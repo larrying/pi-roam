@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "roam.task",
+	"version": "0.4.0",
+	"title": "Roam Tasks",
+	"description": "External HTTP API: turns development tasks into Pi Roam sessions and agent runs, with queueing, webhooks, structured results and an owner board.",
+	"icon": "lan",
+	"requires": ["pi.sessions", "pi.harness", "pi.coding"]
+}

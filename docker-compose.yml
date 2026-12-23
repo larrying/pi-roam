@@ -1,0 +1,58 @@
+# Pi Roam Tasks: one Pi (server) + optional Caddy reverse proxy.
+#
+#   cp .env.example .env    # fill PI_ROAM_TASK_KEYS / PI_ROAM_TASK_KEY + workspace
+#   docker compose up -d --build
+#   docker compose logs -f pi-roam
+#
+# First sign-in (owner link): `docker compose exec pi-roam pi-roam login --link --dir /data/pi`
+# (the `pi-roam` wrapper in the image runs this checkout's src/bin.ts against the data directory's socket).
+# Set PI_PUBLIC_HOST / PI_ROAM_TASK_HOST in .env so requests through the proxy are admitted.
+services:
+  pi-roam:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PI_REPO: ${PI_REPO:-https://github.com/earendil-works/pi.git}
+        PI_REF: ${PI_REF:-main}
+        NODE_IMAGE: ${NODE_IMAGE:-node:26-bookworm-slim}
+    image: pi-roam:latest
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PI_DATA_DIR: ${PI_DATA_DIR:-/data/pi}
+      PI_HOST: ${PI_HOST:-0.0.0.0}
+      PI_PORT: ${PI_PORT:-8799}
+    volumes:
+      - pi-data:/data
+      - pi-home-config:/home/pi/.config/pi
+    # Publish only on loopback: put Caddy (or your own reverse proxy) in front for TLS and a host name.
+    # Requests reaching Pi Roam from a non-loopback address are admitted only for a Host in --public-host /
+    # Public address, so set PI_PUBLIC_HOST (or PI_ROAM_TASK_HOST) when you go through a proxy or a host port.
+    ports:
+      - "127.0.0.1:8799:8799"
+
+  caddy:
+    image: caddy:2
+    profiles: ["proxy"]
+    init: true
+    restart: unless-stopped
+    depends_on:
+      - pi-roam
+    environment:
+      PI_ROAM_TASK_HOST: ${PI_ROAM_TASK_HOST:-tasks.internal}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  pi-data:
+  pi-home-config:
+  caddy-data:
+  caddy-config:

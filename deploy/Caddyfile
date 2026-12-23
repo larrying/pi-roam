@@ -1,0 +1,9 @@
+# Caddy reverse proxy for Pi Roam Tasks.
+# Caddy keeps the original Host header and proxies WebSocket upgrades (/chord) by default.
+# Requests arriving from a non-loopback address must carry one of Pi Roam's allowed host names
+# (start flag --public-host / env PI_PUBLIC_HOST, or the Public address thing in Roam's settings).
+{$PI_ROAM_TASK_HOST:tasks.internal} {
+	# For an internal/corporate CA instead of ACME:
+	# tls internal
+	reverse_proxy pi-roam:8799
+}
