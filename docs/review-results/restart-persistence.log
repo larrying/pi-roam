@@ -1,0 +1,10 @@
+PASS persist: A submitted
+PASS persist: B queued
+restarting container pi-review...
+PASS persist: A row survives restart
+PASS persist: idempotency survives restart
+PASS persist: A terminal after restart
+PASS persist: queued B dispatched and done after restart
+PASS persist: B audit persists (created/dispatched/done)
+PASS persist: B callback delivered once
+SUMMARY pass=8 fail=0

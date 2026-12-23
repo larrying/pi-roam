@@ -1,0 +1,20 @@
+{
+	"providers": {
+		"mock": {
+			"name": "Mock Provider",
+			"baseUrl": "http://callback:19090/v1",
+			"api": "openai-completions",
+			"apiKey": "mock-key",
+			"models": [
+				{
+					"id": "mock-model",
+					"name": "Mock Model",
+					"reasoning": false,
+					"input": ["text"],
+					"contextWindow": 128000,
+					"maxTokens": 4096
+				}
+			]
+		}
+	}
+}

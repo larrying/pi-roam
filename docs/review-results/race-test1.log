@@ -1,0 +1,10 @@
+PASS Host admission: allowed host 200
+PASS Host admission: loopback Host from bridge refused 403
+PASS Host admission: unknown Host refused 403
+PASS concurrent GET + cancel keeps cancelled state and single audit
+PASS worker kill: task created
+PASS worker kill: worker process killed
+PASS worker kill: health still 200
+PASS worker kill: task terminal after recovery
+PASS worker kill: subsequent task completes
+SUMMARY pass=9 fail=0

@@ -5,7 +5,7 @@
 本仓库**没有官方 Pi Roam Docker 镜像**，`Dockerfile` 从 Pi Roam 源码构建：
 
 - builder 阶段：`git clone` Git 仓库（`PI_REPO` / `PI_REF`，默认 `main`，建议 pin 到 commit/tag），执行 `npm ci --ignore-scripts && npm run hydrate:model-data && npm run build`，并用 Rust 编译 `packages/env` 的 pi-env daemon（This device 的终端/文件/工具依赖它）。
-- runtime 阶段：拷贝构建好的 `/opt/pi`，安装 task 插件，创建非 root 用户 `pi`，入口脚本在前台运行 `pi-roam server --dir /data/pi --host 0.0.0.0 --port 8799`。
+- runtime 阶段：拷贝构建好的 `/opt/pi`（含 Rust daemon 精简二进制），安装 task 插件，创建非 root 用户 `pi`。入口脚本在前台运行 `pi-roam server`：`main` 分支传 `--host 0.0.0.0 --port 8799`（以及可选 `--public-host`）；固定到 `v1.11.0` 时不传这两个参数，构建期补丁让 server 读取 `PI_HOST` 监听地址，`PI_PUBLIC_HOST` 由插件计入允许 Host。
 
 构建注意：
 
@@ -47,6 +47,7 @@
   ```sh
   docker compose exec pi-roam pi-roam login --link --dir /data/pi
   ```
+  若固定 `PI_REF=v1.11.0`（该版本没有 `login` 子命令），owner 链接打印在 `docker compose logs pi-roam` 的启动日志中。
   link 在 10 分钟内一次性有效；若经域名/反代打开页面，确保该 Host 已在允许列表（上面的 `PI_PUBLIC_HOST`）。之后可以在 UI 里给同事发邀请链接/设置角色。
 - 可以让反代前置公司 SSO 只做网络层准入，但 Roam 页面本身仍需要 Roam 的邀请/owner 登录；若想统一身份/外网访问，用 Pi Roam 的 Radius 集成（Global → Radius，登录后同步组织人员并可选开 Remote access）。
 - 对外 API（`/x/roam.task/...`）使用本插件自己的 API key（`Authorization: Bearer` / `X-API-Key`），与页面登录无关；仍受上面的 Host 准入约束。生产环境请确保只从内网/入口调用并强制 TLS。

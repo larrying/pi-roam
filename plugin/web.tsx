@@ -16,7 +16,7 @@ import {
 	useLinks,
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { type AuditView, TaskApp, TaskBoard, type TaskView } from "./contract.ts";
 import { messages } from "./messages.ts";
 
@@ -58,6 +58,7 @@ export function TaskBoardView(_props: AppProps<undefined>) {
 		undefined,
 	);
 	const [busy, setBusy] = useState<string | undefined>(undefined);
+	const eventRequest = useRef(0);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: `tick` restarts the poll when Refresh is pressed.
 	useEffect(() => {
@@ -120,13 +121,23 @@ export function TaskBoardView(_props: AppProps<undefined>) {
 
 	const toggleDetails = async (task: TaskView) => {
 		if (expanded === task.id) {
+			eventRequest.current++;
 			setExpanded(undefined);
+			setEvents(undefined);
 			return;
 		}
+		const request = ++eventRequest.current;
 		setExpanded(task.id);
+		setEvents(undefined);
 		if (held === undefined) return;
 		const answer = await action.overlap((ctx) => held.plain.events({ taskId: task.id, limit: 50 }, ctx));
-		if (answer.kind === "done") setEvents({ taskId: task.id, rows: answer.value });
+		if (request !== eventRequest.current) return;
+		if (answer.kind === "done") {
+			setEvents({ taskId: task.id, rows: answer.value });
+			setLoadError(undefined);
+		} else {
+			setLoadError(answer.error);
+		}
 	};
 
 	const cancelTask = async (task: TaskView) => {

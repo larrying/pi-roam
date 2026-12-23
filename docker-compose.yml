@@ -6,6 +6,7 @@
 #
 # First sign-in (owner link): `docker compose exec pi-roam pi-roam login --link --dir /data/pi`
 # (the `pi-roam` wrapper in the image runs this checkout's src/bin.ts against the data directory's socket).
+# On PI_REF=v1.11.0 (no `login` subcommand) the owner link is printed in `docker compose logs pi-roam` at startup.
 # Set PI_PUBLIC_HOST / PI_ROAM_TASK_HOST in .env so requests through the proxy are admitted.
 services:
   pi-roam:

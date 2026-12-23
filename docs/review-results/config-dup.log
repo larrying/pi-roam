@@ -1,0 +1,7 @@
+PASS duplicate name: second secret rejected 401
+PASS duplicate name: first secret works
+PASS duplicate name: first creates task
+PASS duplicate name: callback sent
+PASS duplicate name: callback went to first hook
+PASS duplicate name: signature uses first secret
+SUMMARY dup pass=6 fail=0

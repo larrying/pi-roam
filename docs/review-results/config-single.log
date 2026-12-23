@@ -1,0 +1,14 @@
+PASS single: health no auth
+PASS single: key auth works
+PASS single: old multi key rejected 401
+PASS single: no auth 401
+PASS single: create submitted (defaults source? explicit source used)
+PASS single: callback from env
+PASS single: task done
+PASS single: callback delivered to env URL
+PASS single: callback signature
+PASS structured=off: no delivery instructions
+PASS single: default source is PI_ROAM_TASK_NAME
+PASS unlimited: first submitted
+PASS unlimited: second submitted not queued
+SUMMARY pass=13 fail=0

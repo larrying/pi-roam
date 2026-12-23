@@ -1,0 +1,4 @@
+PASS idlefail 0: task created
+PASS idlefail 0: task not failed while watchdog disabled
+PASS idlefail 0: cleanup cancel succeeds
+SUMMARY idlefail0 pass=3 fail=0

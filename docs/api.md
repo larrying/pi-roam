@@ -14,7 +14,7 @@
 | `submitted` | 会话已创建、任务已投递给 agent；等待 worker 开始/产出 |
 | `running` | agent 正在运行（来自 `SessionControl.answer` 的 `working`） |
 | `done` | 读到最终回答（`answer` 非空；如回答含结构化 JSON 则解析到 `result`） |
-| `failed` | 派发/创建会话失败（`error` 有原因）；或用户取消？不，取消是 `cancelled` |
+| `failed` | 派发/创建会话失败，或 agent 运行结束但一直没有最终回答（`PI_ROAM_TASK_IDLE_FAIL_MS`，`error` 有原因）；用户取消是 `cancelled` |
 | `cancelled` | 已调用 cancel 停止（或在队列中直接取消） |
 
 ## 结构化结果（result）
@@ -71,11 +71,11 @@ result: {
 | `prompt` | string | 是 | 任务描述（≤ 20000 字符），交给 agent（末尾会附结构化指示，见上） |
 | `title` | string | 否 | 会话名，≤ 120 字符；缺省取 `prompt` 第一行前 80 字符 |
 | `source` | string | 否 | 调用方/来源系统名，≤ 200 字符；缺省为该 API key 的 `name`，显示在 agent 看到的发送者信息中 |
-| `requestId` | string | 否 | 幂等键，≤ 200 字符；同一 `(source, requestId)` 重复提交只创建一次；缺省自动生成 |
+| `requestId` | string | 否 | 幂等键，≤ 200 字符；同一 `(workspace, source, requestId)` 重复提交只创建一次；缺省自动生成 |
 
 响应：
 - `202 Accepted`：新任务已排队或已派发（看响应里的 `status` 是 `queued` 还是 `submitted`）
-- `200 OK`：幂等命中（同一 `source + requestId`），返回已有记录并带 `"duplicate": true`
+- `200 OK`：幂等命中（同一 workspace 内的 `source + requestId`），返回已有记录并带 `"duplicate": true`
 - `500`：派发失败（如 workspace 配置错误），返回已落库的视图（`status: "failed"`、`error`）
 - `400`：body 不合法；`401`：未授权
 - `429`：触发限制——该 key 超过每分钟请求上限（响应头 `Retry-After: <秒>`，body `{"error":"rate limit exceeded","retryAfterSeconds":N}`）；或在途任务达到 `PI_ROAM_TASK_MAX_PENDING`（body `{"error":"too many pending tasks","limit":N}`）
@@ -83,7 +83,7 @@ result: {
 说明：
 - 返回体就是单个任务视图（见上）。
 - 创建成功后立刻尝试派发；若并发已满则 `status: "queued"`，之后由后台循环自动派发，无需再调用。
-- 同一 `requestId` 的重复请求不会重复构建会话或重复投递。
+- 同一 `(workspace, source, requestId)` 的重复请求不会重复构建会话或重复投递；幂等作用域限制在 key 绑定的 workspace 内，不会返回其他 workspace 的任务。
 
 ## GET /v1/tasks — 列出任务
 
@@ -179,7 +179,7 @@ export function verify(apiKey, rawBody, header) {
 ## 限流与配额
 
 - **每 key 限流**：`PI_ROAM_TASK_RATE_PER_MINUTE`（默认 0 = 不限）为每个 API key 的 `POST /v1/tasks` 设置每分钟请求上限；key 配置里的 `requestsPerMinute` 可单独覆盖。使用内存滑动窗口（1 分钟），超限返回 `429` + `Retry-After`。插件重载或服务重启后计数清零。
-- **在途上限**：`PI_ROAM_TASK_MAX_PENDING`（默认 0 = 不限）限制 `queued + submitted + running` 的任务总数，达到后新提交返回 `429`；幂等重放（已存在的 `source + requestId`）不占新名额、仍返回 `200 duplicate`。
+- **在途上限**：`PI_ROAM_TASK_MAX_PENDING`（默认 0 = 不限）限制 `queued + submitted + running` 的任务总数，达到后新提交返回 `429`；幂等重放（同一 workspace 内已存在的 `source + requestId`）不占新名额、仍返回 `200 duplicate`。
 - 这两项与并发上限 `PI_ROAM_TASK_MAX_ACTIVE` 相互独立。
 
 ## 并发与排队
@@ -187,6 +187,7 @@ export function verify(apiKey, rawBody, header) {
 - `PI_ROAM_TASK_MAX_ACTIVE`（默认 4，0 = 不限）：全局正在运行（`submitted` + `running`）的任务上限；达到上限时新任务进入 `queued`，由后台循环在有空位时按创建时间先进先出派发。
 - 派发是串行决策的（不会因并发请求超卖名额）；取消/失败/完成会释放名额。
 - 每个运行中的任务占用一个 session worker 进程，注意容器内存/CPU。
+- 派发后如果 agent 运行结束却一直没有最终回答（例如模型请求失败），会话状态会变成 `idle`；任务超过 `PI_ROAM_TASK_IDLE_FAIL_MS`（默认 10 秒）后会标记 `failed` 并释放并发槽位，避免永远占位。
 
 ## curl 示例
 
@@ -218,6 +219,6 @@ curl -sS -X POST "$BASE/v1/tasks/<id>/redeliver" -H "Authorization: Bearer $KEY"
 ## 暂未提供（规划）
 
 - 游标分页/时间范围查询（当前列表先取最新 100 条）
-- 每 key 配额/速率限制、按 key 的并发上限
+- 每 key 持久化配额/计费、按 key 的并发上限（速率限制已支持：`PI_ROAM_TASK_RATE_PER_MINUTE` / key 的 `requestsPerMinute`）
 - 请求级覆盖 workspace/model/folder
 - SSE/WebSocket 事件流、指标导出（Prometheus）、独立审计查询接口（板内/单任务 events 已有）

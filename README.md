@@ -12,7 +12,7 @@
 业务系统 ──HTTP(API key)──► 反代(Caddy/nginx, TLS) ──► Pi Roam server (容器)
                                                           │ /x/roam.task/v1/tasks
                                                           │   ├─ 鉴权（Bearer / X-API-Key）
-                                                          │   ├─ 幂等（source + requestId）
+                                                          │   ├─ 幂等（workspace + source + requestId）
                                                           │   ├─ makeWorkspace(SessionWorkspace)  ← 建会话
                                                           │   └─ SessionControl.send(...)         ← 派给 agent
                                                           ▼
@@ -32,13 +32,15 @@ API 与状态流转细节见 [docs/api.md](docs/api.md)，部署与运维见 [do
 ├── .env.example               # 环境变量样例
 ├── deploy/                    # Caddyfile / nginx 示例
 ├── scripts/entrypoint.sh      # 安装插件到 Pi 的 plugin root，前台启动 server
-├── plugin/                    # Pi Roam 插件 roam.task (server facet)
-│   ├── plugin.json
-│   ├── plugin.ts
-│   └── server.ts
+├── plugin/                    # Pi Roam 插件 roam.task（server facet + owner Tasks 面板）
+│   ├── plugin.json / plugin.ts / package.json
+│   ├── server.ts / contract.ts / web.tsx / messages.ts
+│   └── README.md
+├── scripts/                   # entrypoint.sh、v1.11.0 兼容补丁、API/配置回归测试脚本
 ├── docs/
 │   ├── api.md
-│   └── deploy.md
+│   ├── deploy.md
+│   └── review-report.md
 └── README.md
 ```
 
@@ -58,6 +60,8 @@ docker compose logs -f pi-roam
 ```sh
 docker compose exec pi-roam pi-roam login --link --dir /data/pi
 ```
+
+> 使用 `PI_REF=v1.11.0` 时该版本还没有 `login` 子命令：owner 链接会直接打印在 `docker compose logs pi-roam` 的启动日志里（`Open http://127.0.0.1:8799/_pi-roam/sign-in/owner/#...`），其余流程相同。
 
 打开输出的 owner link，完成首次登录；在 Home/Global Settings 里：
 
@@ -97,6 +101,7 @@ curl -sS http://127.0.0.1:8799/x/roam.task/v1/tasks/<id> \
 | `PI_ROAM_TASK_MAX_ACTIVE` | 并发运行（`submitted`/`running`）会话上限，默认 `4`；`0` = 不限制；超出时新任务 `queued`，有空位自动派发 |
 | `PI_ROAM_TASK_CALLBACK_BACKOFF_MS` | 回调失败后的首次退避毫秒，默认 `5000`（之后 ×2，上限 300000）；一般无需改 |
 | `PI_ROAM_TASK_MAX_PENDING` | 在途任务（`queued`+`submitted`+`running`）上限，默认 `0`（不限，最大 500）；超过后 POST `/tasks` 返回 `429` |
+| `PI_ROAM_TASK_IDLE_FAIL_MS` | agent 会话进入 `idle` 但没有最终回答时，任务多久后自动标记 `failed` 并释放并发槽位（默认 `10000` 毫秒；`0` = 关闭） |
 | `PI_ROAM_TASK_RATE_PER_MINUTE` | 每个 API key 调 POST `/v1/tasks` 的每分钟上限，默认 `0`（不限）；key 配置里 `requestsPerMinute` 可单独覆盖 |
 | `PI_ROAM_TASK_STRUCTURED` | 默认 `on`：在任务文本末尾附加“新建分支提交 + 最终回复带 ```json{branch,commit,summary,changedFiles,mrUrl}``` 结构化结果”的指示；`off` 关闭 |
 | `PI_DATA_DIR` | Pi 的数据/配置目录（`--dir`），默认 `/data/pi` |
@@ -112,7 +117,7 @@ curl -sS http://127.0.0.1:8799/x/roam.task/v1/tasks/<id> \
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| `POST` | `/tasks` | 创建任务（建 session + 派给 agent）；`source + requestId` 幂等 |
+| `POST` | `/tasks` | 创建任务（建 session + 派给 agent）；`workspace + source + requestId` 幂等 |
 | `GET` | `/tasks` | 列出本 key 目标 workspace 的任务：`?limit=20&source=&status=&notify=`（`notify=failed` 即死信列表） |
 | `GET` | `/tasks/:id` | 查状态与最终回答（`submitted`/`queued`/`running`/`done`/`failed`/`cancelled`） |
 | `POST` | `/tasks/:id/cancel` | 停止 agent 并标记 `cancelled` |

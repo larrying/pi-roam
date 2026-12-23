@@ -1,0 +1,3 @@
+PASS singlebadcb: invalid single config rejected 401
+PASS singlebadcb: health still 200
+SUMMARY singlebadcb pass=2 fail=0

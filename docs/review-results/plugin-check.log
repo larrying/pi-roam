@@ -1,0 +1,6 @@
+
+> pi-roam-task-plugin@0.4.0 check
+> tsc -p . && biome check --error-on-warnings . && pi-roam plugin check .
+
+Checked 9 files in 56ms. No fixes applied.
+/work: no findings

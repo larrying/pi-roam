@@ -1,0 +1,160 @@
+RUN finalB (base=18799 cb=19090)
+--- testAuthValidationAndEdges
+PASS health no auth 200
+PASS list no auth 401
+PASS list wrong bearer 401
+PASS list X-API-Key 200
+PASS list lowercase bearer 200
+PASS list non-bearer auth falls back X-API-Key
+PASS POST array body 400
+PASS POST null body 400
+PASS POST string body 400
+PASS POST number body 400
+PASS POST empty object body 400
+PASS POST malformed json 400
+PASS POST blank prompt 400
+PASS POST prompt >20000 400
+PASS POST title number 400
+PASS POST source number 400
+PASS POST requestId number 400
+PASS POST source >200 400
+PASS POST requestId >200 400
+PASS title 120 accepted
+PASS title 121 rejected 400
+PASS empty source defaults to key name
+PASS empty title defaults from prompt first line
+PASS whitespace title defaults from prompt first line
+PASS prompt exactly 20000 accepted
+PASS unicode title/source accepted
+PASS list limit=0 -> 400
+PASS list limit=101 -> 400
+PASS list limit=abc -> 400
+PASS list limit=-1 -> 400
+PASS list limit=1.5 -> 400
+PASS list limit=100 -> 200
+PASS list limit=1 -> 200
+PASS list notify=failed&limit=5 -> 200
+PASS list source=nonexistent-xyz&limit=5 -> 200
+PASS list unknown source empty result
+PASS GET /tasks/does-not-exist unknown 404
+PASS GET /tasks/does-not-exist/events unknown 404
+PASS POST /tasks/does-not-exist/cancel unknown 404
+PASS POST /tasks/does-not-exist/redeliver unknown 404
+PASS GET overlong id not 500
+PASS events overlong id not 500
+PASS cancel overlong id not 500
+PASS events unknown with invalid limit either 400/404
+PASS events invalid limit=0 400/404
+PASS events invalid limit=201 400/404
+PASS events invalid limit=abc 400/404
+--- testHappyPathAndStructured
+PASS create valid 202 submitted
+PASS create view fields
+PASS create view excludes prompt/password fields
+PASS duplicate 200 duplicate true
+PASS duplicate ignores different prompt
+PASS same requestId other source new task
+PASS happy task done
+PASS happy answer present
+PASS happy result parsed
+PASS happy state terminal null
+PASS events 200
+PASS event task.created
+PASS event task.dispatched
+PASS event task.done
+PASS events include callback.delivered
+PASS events newest first
+PASS structured instruction injected into model prompt
+PASS saved task view has no prompt field
+PASS plain done
+PASS plain result
+PASS two blocks uses last done
+PASS two blocks uses last result
+PASS bad json null done
+PASS bad json null result
+PASS huge result keeps valid json done
+PASS huge result keeps valid json result
+PASS callbackUrl body ignored in view
+PASS callbackUrl body ignored task done
+PASS callbackUrl body ignored callback sent
+PASS callbackUrl body ignored actual callback
+PASS list source+status done
+PASS list combined filters
+PASS cross-workspace get 404
+PASS cross-workspace cancel 404
+PASS cross-workspace events 404
+PASS ops list excludes crm tasks
+PASS cross-ws idem: crm created
+PASS cross-ws idem: ops creates its own task
+PASS cross-ws idem: ops task visible to ops
+PASS cross-ws idem: crm task hidden from ops
+--- testConcurrencyIdempotencyAndDispatchState
+PASS concurrent duplicate: one 202 rest 200
+PASS concurrent duplicate: one row
+PASS queued task never exposes session during dispatch
+--- testQueueAndLimits
+PASS queue: first submitted
+PASS queue: second queued
+PASS queue: third queued
+PASS maxPending: fourth returns 429
+PASS queued GET state null
+PASS cancel queued: cancelled stopped false
+PASS cancel queued events include task.queued and task.cancelled
+PASS after cancel queued slot freed: new queued
+PASS queue: slow A done
+PASS queue: C and E done
+PASS queue FIFO: C dispatched before E
+PASS queued cancel callback task.cancelled
+PASS cancel done task leaves done
+PASS cap filled
+PASS at maxPending duplicate still 200
+--- testRateLimit
+PASS rate limit: first 3 pass validation
+PASS rate limit: 4th 429 with headers
+PASS rate limit: GET not limited
+PASS rate limit: other key unaffected
+--- testLlmFailureAndSlot
+PASS llm fail create 202
+PASS llm fail task becomes terminal failed
+PASS after fail: new task submitted
+PASS after fail: next task completes
+PASS llm failure events include task.failed
+--- testDeadLetterAndRedeliver
+PASS dead key create 500 failed
+PASS dead letter notify failed
+PASS dead letter notifyError HTTP 500
+PASS dead letter nextNotifyAt null
+PASS dead letter 5 callback attempts
+PASS callback attempts header 1..5
+PASS dead audit has callback.failed x4 and callback.dead
+PASS list notify=failed includes task
+PASS redeliver returns pending
+PASS redeliver delivers and resets attempts
+PASS redeliver audit callback.retry and delivered
+PASS redeliver one extra callback
+PASS callback signature valid
+PASS callback headers/content-type
+PASS callback payload fields
+PASS redeliver non-terminal 409
+PASS ops task done
+PASS redeliver no callback 400
+--- testCallbackTimeout
+PASS timeout task failed dispatch
+PASS timeout callback attempt arrived
+PASS timeout attempt counted and pending
+PASS timeout error names timeout/abort
+PASS timeout sets nextNotifyAt
+PASS timeout retry delivered as attempt 2
+PASS timeout callback attempts headers
+--- testCancelAndRaces
+PASS slow create 202
+PASS slow reaches running/submitted
+PASS cancel active 200 cancelled stopped
+PASS cancel terminal idempotent
+PASS cancelled task stays cancelled
+PASS cancelled callback delivered
+PASS immediate cancel trial 0 stays cancelled
+PASS immediate cancel trial 1 stays cancelled
+PASS immediate cancel trial 2 stays cancelled
+PASS cancel during dispatch never resurrects cancelled task
+SUMMARY pass=149 fail=0

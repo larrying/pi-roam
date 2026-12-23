@@ -1,0 +1,3 @@
+PASS idlefail whitespace: task created
+PASS idlefail whitespace defaults to 10000ms and fails idle task
+SUMMARY idlefailws pass=2 fail=0

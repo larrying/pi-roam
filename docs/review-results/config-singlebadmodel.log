@@ -1,0 +1,3 @@
+PASS singlebadmodel: invalid single config rejected 401
+PASS singlebadmodel: health still 200
+SUMMARY singlebadmodel pass=2 fail=0

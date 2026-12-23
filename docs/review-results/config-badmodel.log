@@ -1,0 +1,4 @@
+PASS invalid thinking key skipped 401
+PASS valid sibling key works
+PASS invalid thinking key cannot create
+SUMMARY badmodel pass=3 fail=0

@@ -1,0 +1,4 @@
+PASS wskey: rejected 401
+PASS wskey: authenticated GET rejected 401
+PASS wskey: health still 200
+SUMMARY wskey pass=3 fail=0

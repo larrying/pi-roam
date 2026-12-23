@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
 	and,
 	arr,
+	bool,
 	type Ctx,
 	contribute,
 	defineFacet,
@@ -85,6 +86,12 @@ const DEFAULT_MAX_ACTIVE = 4;
 
 /** Default background loop period in milliseconds (env `PI_ROAM_TASK_POLL_MS`). */
 const DEFAULT_POLL_MS = 2000;
+
+/** How long a task may sit in `submitted`/`running` with an idle session and no answer before it is failed. */
+const DEFAULT_IDLE_FAIL_MS = 10_000;
+
+/** Thinking levels accepted in a configured model choice (matches harness `ModelChoice`). */
+const MODEL_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 /** How much of an answer's parsed structured result is stored (JSON text). */
 const RESULT_MAX = 50_000;
@@ -214,8 +221,11 @@ const TaskStore = taskPlugin.local("task-store", {
 		create: method(obj({ row: TaskRowSchema })),
 		/** Task `id`, or `null`. */
 		get: method(obj({ id: str({ min: 1, max: 100 }) }), union([TaskRowSchema, nul()])),
-		/** The task `source` already sent with `requestId`, or `null` (idempotency). */
-		find: method(obj({ source: str({ max: 200 }), requestId: str({ max: 200 }) }), union([TaskRowSchema, nul()])),
+		/** The task in `workspace` that `source` already sent with `requestId`, or `null` (idempotency). */
+		find: method(
+			obj({ workspace: str({ max: 200 }), source: str({ max: 200 }), requestId: str({ max: 200 }) }),
+			union([TaskRowSchema, nul()]),
+		),
 		/** Workspace `workspace`'s tasks, newest first, at most `limit`. */
 		list: method(obj({ workspace: str({ max: 200 }), limit: int({ min: 1, max: 100 }) }), arr(TaskRowSchema)),
 		/** Every workspace's latest tasks (newest first), optionally of one `status` (`""`: any). */
@@ -228,9 +238,12 @@ const TaskStore = taskPlugin.local("task-store", {
 		inFlight: method(obj({ limit: int({ min: 1, max: 500 }) }), arr(TaskRowSchema)),
 		/** Tasks whose webhook is pending, earliest due first, at most `limit`. */
 		pendingCallbacks: method(obj({ limit: int({ min: 1, max: 100 }) }), arr(TaskRowSchema)),
-		/** Records the session a task was dispatched to. */
-		setSession: method(obj({ id: str({ min: 1, max: 100 }), session: str({ max: 200 }) })),
-		/** Changes a task's status, answer, result and error (its prompt, session and callback stay). */
+		/** Atomically marks a queued task submitted with its session; false when it is no longer queued. */
+		markSubmitted: method(
+			obj({ id: str({ min: 1, max: 100 }), session: str({ max: 200 }), updatedAt: EpochMs }),
+			bool(),
+		),
+		/** Changes a task's status, answer, result and error; answers the previous status, or null when not applied. */
 		setStatus: method(
 			obj({
 				id: str({ min: 1, max: 100 }),
@@ -240,6 +253,7 @@ const TaskStore = taskPlugin.local("task-store", {
 				result: str({ max: RESULT_MAX }),
 				updatedAt: EpochMs,
 			}),
+			union([str({ max: 40 }), nul()]),
 		),
 		/** Records a callback delivery attempt's outcome (`notify`: `pending`, `sent` or `failed`). */
 		setNotify: method(
@@ -280,6 +294,10 @@ type TaskConfig = {
 	readonly callbackBackoffMs: number;
 	readonly ratePerMinute: number;
 	readonly maxPending: number;
+	/** How long an idle session without an answer keeps a task alive before it is failed (`0`: never). */
+	readonly idleFailMs: number;
+	/** Host names admitted besides loopback (env `PI_PUBLIC_HOST`, comma-separated), as the client sends them. */
+	readonly publicHosts: readonly string[];
 };
 
 /** What the routes and the loop read: the server runtime and the loaded configuration. */
@@ -297,6 +315,9 @@ const HEALTH_PATH = taskPlugin.route("v1/health");
 
 /** Serializes dispatch decisions in this server process so concurrent requests can't exceed the version limit. */
 let dispatchGate: Promise<unknown> = Promise.resolve();
+
+/** Tasks whose dispatch is in flight: a cancel waits for it so it can stop the new session instead of racing it. */
+const dispatchInFlight = new Map<string, Promise<void>>();
 
 /** Runs `fn` after every earlier dispatch decision settled (a rejection doesn't hold up the next). */
 function withDispatchGate<T>(fn: () => Promise<T>): Promise<T> {
@@ -316,6 +337,7 @@ export default defineFacet((host) => {
 		const runtime = self.registry(ServerRuntime);
 		const deps: Deps = { runtime, config };
 		self.contribute(Http, {
+			...(config.publicHosts.length === 0 ? {} : { hosts: config.publicHosts }),
 			routes: {
 				[`POST ${TASKS_PATH}`]: { crossSite: true, handler: (request, ctx) => createTask(request, ctx, deps) },
 				[`GET ${TASKS_PATH}`]: { crossSite: true, handler: (request, ctx) => listTasks(request, ctx, deps) },
@@ -357,11 +379,13 @@ function serveTaskStore(host: FacetHost<PiRoamPrincipal>): void {
 					return null;
 				}, ctx),
 			get: ({ id }, ctx) => self.tx(async (tx) => (await tx.get(rows, { id })) ?? null, ctx),
-			find: ({ source, requestId }, ctx) =>
+			find: ({ workspace, source, requestId }, ctx) =>
 				self.tx(async (tx) => {
 					const page = await tx.page(
 						rows,
-						query(Tasks).where((row) => and(eq(row.source, source), eq(row.requestId, requestId))),
+						query(Tasks).where((row) =>
+							and(eq(row.workspace, workspace), eq(row.source, source), eq(row.requestId, requestId)),
+						),
 						1,
 					);
 					return page.items[0] ?? null;
@@ -467,19 +491,22 @@ function serveTaskStore(host: FacetHost<PiRoamPrincipal>): void {
 						).items,
 					ctx,
 				),
-			setSession: ({ id, session }, ctx) =>
+			markSubmitted: ({ id, session, updatedAt }, ctx) =>
 				self.tx(async (tx) => {
 					const row = await tx.get(rows, { id });
-					if (row === undefined) return null;
-					tx.update(rows, { id }, { session });
-					return null;
+					if (row === undefined || row.status !== "queued") return false;
+					tx.update(rows, { id }, { session, status: "submitted", updatedAt });
+					return true;
 				}, ctx),
 			setStatus: ({ id, status, answer, error, result, updatedAt }, ctx) =>
 				self.tx(async (tx) => {
 					const row = await tx.get(rows, { id });
 					if (row === undefined) return null;
+					// A terminal state is sticky: a late dispatch/refresh/cancel never overwrites done/failed/cancelled.
+					const terminal = row.status === "done" || row.status === "failed" || row.status === "cancelled";
+					if (terminal && row.status !== status) return null;
 					tx.update(rows, { id }, { status, answer, error, result, updatedAt });
-					return null;
+					return row.status;
 				}, ctx),
 			setNotify: ({ id, notify, notifyAttempts, notifyError, nextNotifyAt }, ctx) =>
 				self.tx(async (tx) => {
@@ -582,8 +609,6 @@ async function createTask(request: HttpRequest, ctx: Ctx, deps: Deps): Promise<H
 	const body = parsed.body;
 	return deps.runtime.value.host.root(async (root) => {
 		const store = await root.get(TaskStore, {});
-		const existing = await store.find({ source: body.source, requestId: body.requestId }, root);
-		if (existing !== null) return jsonResponse(200, { ...jsonObject(taskView(existing)), duplicate: true });
 		const id = uuidv7();
 		const now = epochNow();
 		const title = body.title ?? defaultTitle(body.prompt);
@@ -609,8 +634,16 @@ async function createTask(request: HttpRequest, ctx: Ctx, deps: Deps): Promise<H
 			createdAt: now,
 			updatedAt: now,
 		};
+		let existing: TaskRow | null = null;
 		let capped = false;
+		// The lookup and the insert are one dispatch-gated decision, so concurrent retries with the same
+		// (source, requestId) cannot both pass the lookup and create two rows.
 		await withDispatchGate(async () => {
+			existing = await store.find(
+				{ workspace: String(key.workspace), source: body.source, requestId: body.requestId },
+				root,
+			);
+			if (existing !== null) return;
 			if (deps.config.maxPending > 0) {
 				const inFlight = await store.inFlight({ limit: deps.config.maxPending }, root);
 				if (inFlight.length >= deps.config.maxPending) {
@@ -621,6 +654,7 @@ async function createTask(request: HttpRequest, ctx: Ctx, deps: Deps): Promise<H
 			await store.create({ row }, root);
 			await recordAudit(root, store, row, "task.created", `requestId=${body.requestId}`);
 		});
+		if (existing !== null) return jsonResponse(200, { ...jsonObject(taskView(existing)), duplicate: true });
 		if (capped) return jsonResponse(429, { error: "too many pending tasks", limit: deps.config.maxPending });
 		// Dispatch as many queued tasks as free slots allow (this one included when it fits).
 		await withDispatchGate(() => drainQueue(root, deps));
@@ -661,12 +695,13 @@ async function getTask(request: HttpRequest, id: string, ctx: Ctx, deps: Deps): 
 	const key = authorize(request, deps.config);
 	if (key === undefined) return jsonResponse(401, { error: "unauthorized" });
 	if (id === "") return jsonResponse(400, { error: "missing task id" });
+	if (id.length > 100) return jsonResponse(404, { error: "task not found" });
 	return deps.runtime.value.host.root(async (root) => {
 		const store = await root.get(TaskStore, {});
 		const row = await store.get({ id }, root);
 		if (row === null || row.workspace !== String(key.workspace))
 			return jsonResponse(404, { error: "task not found" });
-		const refreshed = await refreshTask(root, store, row);
+		const refreshed = await refreshTask(root, store, row, deps.config.idleFailMs);
 		const viewRow =
 			refreshed.error === undefined ? refreshed.row : { ...refreshed.row, error: refreshed.error.slice(0, 1000) };
 		return jsonResponse(200, {
@@ -681,6 +716,7 @@ async function cancelTask(request: HttpRequest, id: string, ctx: Ctx, deps: Deps
 	const key = authorize(request, deps.config);
 	if (key === undefined) return jsonResponse(401, { error: "unauthorized" });
 	if (id === "") return jsonResponse(400, { error: "missing task id" });
+	if (id.length > 100) return jsonResponse(404, { error: "task not found" });
 	return deps.runtime.value.host.root(async (root) => {
 		const store = await root.get(TaskStore, {});
 		const row = await store.get({ id }, root);
@@ -697,6 +733,7 @@ async function redeliverTask(request: HttpRequest, id: string, ctx: Ctx, deps: D
 	const key = authorize(request, deps.config);
 	if (key === undefined) return jsonResponse(401, { error: "unauthorized" });
 	if (id === "") return jsonResponse(400, { error: "missing task id" });
+	if (id.length > 100) return jsonResponse(404, { error: "task not found" });
 	return deps.runtime.value.host.root(async (root) => {
 		const store = await root.get(TaskStore, {});
 		const row = await store.get({ id }, root);
@@ -716,6 +753,7 @@ async function listEvents(request: HttpRequest, id: string, ctx: Ctx, deps: Deps
 	const key = authorize(request, deps.config);
 	if (key === undefined) return jsonResponse(401, { error: "unauthorized" });
 	if (id === "") return jsonResponse(400, { error: "missing task id" });
+	if (id.length > 100) return jsonResponse(404, { error: "task not found" });
 	const limit = intParam(request.query.get("limit"), 50, 1, 200);
 	if (limit === undefined) return jsonResponse(400, { error: "limit must be an integer from 1 to 200" });
 	return deps.runtime.value.host.root(async (root) => {
@@ -740,10 +778,14 @@ async function cancelById(
 	root: Ctx<PiRoamPrincipal>,
 	id: string,
 ): Promise<{ readonly row: TaskRow; readonly stopped: boolean } | null> {
+	// A cancel that lands while the task is still being dispatched (workspace/session made, prompt in send) waits
+	// for that dispatch to finish, then stops the running session; otherwise dispatch would resurrect the task.
+	const pendingDispatch = dispatchInFlight.get(id);
+	if (pendingDispatch !== undefined) await pendingDispatch;
 	const store = await root.get(TaskStore, {});
 	const row = await store.get({ id }, root);
 	if (row === null) return null;
-	if (row.status === "done" || row.status === "failed" || row.status === "cancelled") return { row, stopped: false };
+	if (isTerminalStatus(row.status)) return { row, stopped: false };
 	let stopped = false;
 	if (row.session !== "") {
 		try {
@@ -754,12 +796,14 @@ async function cancelById(
 		}
 	}
 	const updatedAt = epochNow();
-	await store.setStatus(
+	const previous = await store.setStatus(
 		{ id: row.id, status: "cancelled", answer: row.answer, error: row.error, result: row.result, updatedAt },
 		root,
 	);
-	await recordAudit(root, store, row, "task.cancelled", stopped ? "stopped" : "");
-	return { row: { ...row, status: "cancelled", updatedAt }, stopped };
+	const final = (await store.get({ id }, root)) ?? { ...row, status: "cancelled", updatedAt };
+	if (previous !== null && previous !== "cancelled" && final.status === "cancelled")
+		await recordAudit(root, store, row, "task.cancelled", stopped ? "stopped" : "");
+	return { row: final, stopped };
 }
 
 /** Resets a terminal task's callback to pending (attempts reset, due now). */
@@ -798,7 +842,7 @@ async function taskPass(ctx: Ctx, deps: Deps): Promise<void> {
 		const active = await store.active({ limit: ACTIVE_LIMIT }, root);
 		for (const row of active) {
 			if (isAborted(root)) return;
-			await refreshTask(root, store, row);
+			await refreshTask(root, store, row, deps.config.idleFailMs);
 		}
 		// 2. Deliver callbacks whose backoff elapsed (sorted by nextNotifyAt, so stop at the first future one).
 		const pending = await store.pendingCallbacks({ limit: PENDING_CALLBACK_LIMIT }, root);
@@ -818,9 +862,9 @@ async function refreshTask(
 	root: Ctx<PiRoamPrincipal>,
 	store: Reference<typeof TaskStore>,
 	row: TaskRow,
+	idleFailMs: number,
 ): Promise<{ readonly row: TaskRow; readonly state: "working" | "idle" | null; readonly error?: string }> {
-	if (row.session === "" || row.status === "done" || row.status === "failed" || row.status === "cancelled")
-		return { row, state: null };
+	if (row.session === "" || row.status === "queued" || isTerminalStatus(row.status)) return { row, state: null };
 	try {
 		const control = await root.get(SessionControl, { session: row.session as SessionId });
 		const read = await control.answer({ entries: ANSWER_ENTRIES }, root);
@@ -836,22 +880,56 @@ async function refreshTask(
 			result = resultFor(answer);
 		} else if (read.state === "working") {
 			status = "running";
+		} else if (read.state === "idle" && idleFailMs > 0 && epochNow() - row.updatedAt >= idleFailMs) {
+			// The agent run ended without a final answer (for example the model request failed): fail the task so it
+			// becomes terminal and frees its concurrency slot instead of staying `running` forever.
+			status = "failed";
+			error = "the agent run ended without a final answer";
+			result = "";
 		}
 		if (status !== row.status || answer !== row.answer || error !== row.error || result !== row.result) {
 			const updatedAt = epochNow();
-			await store.setStatus(
+			const previous = await store.setStatus(
 				{ id: row.id, status, answer, error: error.slice(0, 1000), result: result.slice(0, RESULT_MAX), updatedAt },
 				root,
 			);
+			if (previous === null) {
+				// A concurrent terminal write won (for example cancel): report that stored row, not a stale guess.
+				const fresh = (await store.get({ id: row.id }, root)) ?? row;
+				return { row: fresh, state: isTerminalStatus(fresh.status) ? null : read.state };
+			}
 			const updated: TaskRow = { ...row, status, answer, error: error.slice(0, 1000), result, updatedAt };
-			if (status !== row.status)
-				await recordAudit(root, store, row, statusEvent(status), result === "" ? "" : result);
+			if (status !== previous)
+				await recordAudit(
+					root,
+					store,
+					row,
+					statusEvent(status),
+					status === "failed" ? error : result === "" ? "" : result,
+				);
 			return { row: updated, state: read.state };
 		}
 		return { row, state: read.state };
 	} catch (caught) {
-		// The worker is not available right now (stopped, failed to start, removed): report the stored row.
-		return { row, state: null, error: errorMessage(caught).slice(0, 1000) };
+		// The worker is not available (stopped, failed to start, removed). Give it the same idle grace before
+		// failing the task, so a transient startup error does not kill it but a dead worker cannot hold a slot forever.
+		const message = errorMessage(caught).slice(0, 1000);
+		if (idleFailMs > 0 && epochNow() - row.updatedAt >= idleFailMs) {
+			const updatedAt = epochNow();
+			const error = `the session worker is unavailable: ${message}`.slice(0, 1000);
+			const previous = await store.setStatus(
+				{ id: row.id, status: "failed", answer: row.answer, error, result: row.result, updatedAt },
+				root,
+			);
+			if (previous === null) {
+				const fresh = (await store.get({ id: row.id }, root)) ?? row;
+				return { row: fresh, state: null };
+			}
+			const updated: TaskRow = { ...row, status: "failed", error, updatedAt };
+			if (previous !== "failed") await recordAudit(root, store, row, "task.failed", error);
+			return { row: updated, state: null, error };
+		}
+		return { row, state: null, error: message };
 	}
 }
 
@@ -869,8 +947,30 @@ async function drainQueue(root: Ctx<PiRoamPrincipal>, deps: Deps): Promise<void>
 	}
 }
 
-/** Dispatches one queued task: makes its session in its workspace and sends the prompt to its agent. */
+/** Dispatches one queued task, tracking it so a concurrent cancel can wait for the dispatch before stopping it. */
 async function dispatchTask(
+	root: Ctx<PiRoamPrincipal>,
+	deps: Deps,
+	store: Reference<typeof TaskStore>,
+	row: TaskRow,
+): Promise<void> {
+	const run = dispatchTaskNow(root, deps, store, row);
+	dispatchInFlight.set(
+		row.id,
+		run.then(
+			() => undefined,
+			() => undefined,
+		),
+	);
+	try {
+		await run;
+	} finally {
+		dispatchInFlight.delete(row.id);
+	}
+}
+
+/** Dispatches one queued task: makes its session in its workspace and sends the prompt to its agent. */
+async function dispatchTaskNow(
 	root: Ctx<PiRoamPrincipal>,
 	deps: Deps,
 	store: Reference<typeof TaskStore>,
@@ -879,11 +979,11 @@ async function dispatchTask(
 	const key = deps.config.keys.find((entry) => entry.name === row.keyName);
 	if (key === undefined) {
 		const message = `the API key "${row.keyName}" is no longer configured`;
-		await store.setStatus(
+		const previous = await store.setStatus(
 			{ id: row.id, status: "failed", answer: "", error: message, result: "", updatedAt: epochNow() },
 			root,
 		);
-		await recordAudit(root, store, row, "task.failed", message);
+		if (previous !== null) await recordAudit(root, store, row, "task.failed", message);
 		return;
 	}
 	let session: SessionId | undefined;
@@ -902,8 +1002,8 @@ async function dispatchTask(
 			root,
 		);
 		session = sessionOf(made.workspace);
-		await store.setSession({ id: row.id, session }, root);
-		await (await root.get(SessionControl, { session })).send(
+		const control = await root.get(SessionControl, { session });
+		await control.send(
 			{
 				text: buildPrompt(row, deps.config),
 				author: { kind: "plugin", plugin: taskPlugin.name, name: row.source },
@@ -912,18 +1012,26 @@ async function dispatchTask(
 			},
 			root,
 		);
-		await store.setStatus(
-			{ id: row.id, status: "submitted", answer: "", error: "", result: "", updatedAt: epochNow() },
-			root,
-		);
+		const submitted = await store.markSubmitted({ id: row.id, session, updatedAt: epochNow() }, root);
+		if (!submitted) {
+			const current = await store.get({ id: row.id }, root);
+			if (current?.status === "cancelled") {
+				try {
+					await control.stop({}, root);
+				} catch {
+					// The session ended already.
+				}
+			}
+			return;
+		}
 		await recordAudit(root, store, row, "task.dispatched", `session=${session}`);
 	} catch (error) {
 		const message = errorMessage(error).slice(0, 1000);
-		await store.setStatus(
+		const previous = await store.setStatus(
 			{ id: row.id, status: "failed", answer: "", error: message, result: "", updatedAt: epochNow() },
 			root,
 		);
-		await recordAudit(root, store, row, "task.failed", message);
+		if (previous !== null && previous !== "failed") await recordAudit(root, store, row, "task.failed", message);
 	}
 }
 
@@ -1046,6 +1154,11 @@ function statusEvent(status: string): string {
 	return status === "done" ? "task.done" : status === "running" ? "task.running" : `task.${status}`;
 }
 
+/** Whether a task status is final (never overwritten). */
+function isTerminalStatus(status: string): boolean {
+	return status === "done" || status === "failed" || status === "cancelled";
+}
+
 /** What the agent is sent: the task's prompt, plus the structured-result instructions unless disabled. */
 function buildPrompt(row: Pick<TaskRow, "id" | "prompt">, config: TaskConfig): string {
 	if (!config.structured) return row.prompt;
@@ -1095,7 +1208,28 @@ function parseResult(answer: string): TaskResult | undefined {
 /** The JSON text stored in a task's `result` column (`""` when the answer had no structured block). */
 function resultFor(answer: string): string {
 	const result = parseResult(answer);
-	return result === undefined ? "" : JSON.stringify(result).slice(0, RESULT_MAX);
+	if (result === undefined) return "";
+	let json = JSON.stringify(result);
+	if (json.length <= RESULT_MAX) return json;
+	// Trim changedFiles (then other optional fields) until the stored JSON fits, so it always stays parseable.
+	if (result.changedFiles !== undefined) {
+		const files = [...result.changedFiles];
+		while (files.length > 1) {
+			files.pop();
+			json = JSON.stringify({ ...result, changedFiles: files });
+			if (json.length <= RESULT_MAX) return json;
+		}
+	}
+	const rest: Record<string, unknown> = { ...result };
+	delete rest.changedFiles;
+	json = JSON.stringify(rest);
+	if (json.length <= RESULT_MAX) return json;
+	for (const field of ["mrUrl", "summary", "commit", "branch"]) {
+		delete rest[field];
+		json = JSON.stringify(rest);
+		if (json.length <= RESULT_MAX) return json;
+	}
+	return json.length <= RESULT_MAX ? json : "";
 }
 
 /** A stored structured result, parsed; `undefined` when none. */
@@ -1155,8 +1289,9 @@ function parseCreate(
 	if (typeof prompt !== "string" || prompt.trim().length === 0)
 		return { ok: false, error: "prompt must be a non-empty string" };
 	if (prompt.length > PROMPT_MAX) return { ok: false, error: `prompt must be at most ${PROMPT_MAX} characters` };
-	const title = checkText(body.title, 300);
-	if (title === false) return { ok: false, error: "title must be a string (or omitted)" };
+	const title = checkText(body.title, TITLE_MAX);
+	if (title === false)
+		return { ok: false, error: `title must be a string of at most ${TITLE_MAX} characters (or omitted)` };
 	const source = checkText(body.source, 200);
 	if (source === false) return { ok: false, error: "source must be a string (or omitted)" };
 	const requestId = checkText(body.requestId, 200);
@@ -1165,9 +1300,9 @@ function parseCreate(
 		ok: true,
 		body: {
 			prompt,
-			source: source ?? keyName,
-			requestId: requestId !== undefined && requestId !== "" ? requestId : uuidv7(),
-			...(title === undefined || title === "" ? {} : { title: title.slice(0, TITLE_MAX) }),
+			source: source !== undefined && source.trim() !== "" ? source : keyName,
+			requestId: requestId !== undefined && requestId.trim() !== "" ? requestId : uuidv7(),
+			...(title === undefined || title.trim() === "" ? {} : { title }),
 		},
 	};
 }
@@ -1247,7 +1382,8 @@ function rateLimited(retryAfterSeconds: number): HttpResponse {
 
 /** An optional non-negative integer from env/config, or `false` when invalid. */
 function countFrom(value: unknown, where: string, fallback: number, max: number): number | false {
-	if (value === undefined || value === null || value === "") return fallback;
+	if (value === undefined || value === null) return fallback;
+	if (typeof value === "string" && value.trim() === "") return fallback;
 	const parsed = typeof value === "string" ? Number(value) : value;
 	if (typeof parsed !== "number" || !Number.isInteger(parsed) || parsed < 0 || parsed > max) {
 		console.warn(`pi-roam: ${where} must be an integer from 0 to ${max}`);
@@ -1259,6 +1395,21 @@ function countFrom(value: unknown, where: string, fallback: number, max: number)
 /** Reads the task's configuration from the environment when the plugin loads. */
 function readConfig(): TaskConfig {
 	const keys: TaskApiKey[] = [];
+	const seenNames = new Set<string>();
+	const seenSecrets = new Set<string>();
+	const addKey = (key: TaskApiKey): void => {
+		if (seenNames.has(key.name)) {
+			console.warn(`pi-roam: API key name "${key.name}" is configured twice; the later entry is ignored`);
+			return;
+		}
+		if (seenSecrets.has(key.key)) {
+			console.warn(`pi-roam: API key secret for "${key.name}" is configured twice; the later entry is ignored`);
+			return;
+		}
+		seenNames.add(key.name);
+		seenSecrets.add(key.key);
+		keys.push(key);
+	};
 	const rateRaw = countFrom(process.env.PI_ROAM_TASK_RATE_PER_MINUTE, "PI_ROAM_TASK_RATE_PER_MINUTE", 0, 100_000);
 	const ratePerMinute = rateRaw === false ? 0 : rateRaw;
 	const raw = process.env.PI_ROAM_TASK_KEYS;
@@ -1276,25 +1427,52 @@ function readConfig(): TaskConfig {
 						);
 						continue;
 					}
-					keys.push(key);
+					addKey(key);
 				}
 			}
 		} catch {
 			console.warn("pi-roam: PI_ROAM_TASK_KEYS is not valid JSON");
 		}
 	}
-	const singleKey = process.env.PI_ROAM_TASK_KEY;
-	const singleWorkspace = process.env.PI_ROAM_TASK_WORKSPACE;
-	if (singleKey !== undefined && singleKey !== "" && singleWorkspace !== undefined && singleWorkspace !== "") {
+	const singleKey = process.env.PI_ROAM_TASK_KEY ?? "";
+	const singleWorkspace = process.env.PI_ROAM_TASK_WORKSPACE ?? "";
+	const hasKey = singleKey !== "";
+	const hasWorkspace = singleWorkspace !== "";
+	if (hasKey !== hasWorkspace) {
+		console.warn(
+			"pi-roam: PI_ROAM_TASK_KEY and PI_ROAM_TASK_WORKSPACE must be set together; single-key config ignored",
+		);
+	} else if (hasKey && hasWorkspace) {
+		let valid = true;
+		if (singleKey.trim() === "" || singleKey.length < 8) {
+			console.warn("pi-roam: PI_ROAM_TASK_KEY must be at least 8 non-whitespace characters");
+			valid = false;
+		}
+		if (singleWorkspace.trim() === "" || singleWorkspace.length > 200) {
+			console.warn("pi-roam: PI_ROAM_TASK_WORKSPACE must be a non-empty workspace id of at most 200 characters");
+			valid = false;
+		}
+		const nameRaw = process.env.PI_ROAM_TASK_NAME;
+		const name = nameRaw === undefined || nameRaw.trim() === "" ? "default" : nameRaw;
+		if (name.length > 200) {
+			console.warn("pi-roam: PI_ROAM_TASK_NAME must be at most 200 characters");
+			valid = false;
+		}
+		const modelRaw = process.env.PI_ROAM_TASK_MODEL;
+		const modelInput = modelRaw === undefined || modelRaw.trim() === "" ? undefined : modelRaw;
+		const model = modelFrom(modelInput, "PI_ROAM_TASK_MODEL");
+		if (modelInput !== undefined && model === undefined) valid = false;
 		const callbackUrl = callbackUrlFrom(process.env.PI_ROAM_TASK_CALLBACK_URL, "PI_ROAM_TASK_CALLBACK_URL");
-		keys.push({
-			name: process.env.PI_ROAM_TASK_NAME ?? "default",
-			key: singleKey,
-			workspace: singleWorkspace as WorkspaceId,
-			model: modelFrom(process.env.PI_ROAM_TASK_MODEL, "PI_ROAM_TASK_MODEL"),
-			...(typeof callbackUrl === "string" ? { callbackUrl } : {}),
-			ratePerMinute,
-		});
+		if (callbackUrl === false) valid = false;
+		if (valid)
+			addKey({
+				name,
+				key: singleKey,
+				workspace: singleWorkspace as WorkspaceId,
+				...(model === undefined ? {} : { model }),
+				...(typeof callbackUrl === "string" ? { callbackUrl } : {}),
+				ratePerMinute,
+			});
 	}
 	if (keys.length === 0) {
 		console.warn(
@@ -1303,8 +1481,8 @@ function readConfig(): TaskConfig {
 	}
 	const pollRaw = Number(process.env.PI_ROAM_TASK_POLL_MS);
 	const pollMs = Number.isFinite(pollRaw) && pollRaw >= 250 ? Math.min(Math.floor(pollRaw), 60_000) : DEFAULT_POLL_MS;
-	const maxRaw = Number(process.env.PI_ROAM_TASK_MAX_ACTIVE);
-	const maxActive = Number.isInteger(maxRaw) && maxRaw >= 0 && maxRaw <= 100 ? maxRaw : DEFAULT_MAX_ACTIVE;
+	const maxRaw = countFrom(process.env.PI_ROAM_TASK_MAX_ACTIVE, "PI_ROAM_TASK_MAX_ACTIVE", DEFAULT_MAX_ACTIVE, 100);
+	const maxActive = maxRaw === false ? DEFAULT_MAX_ACTIVE : maxRaw;
 	const structuredFlag = (process.env.PI_ROAM_TASK_STRUCTURED ?? "on").trim().toLowerCase();
 	const structured = !["0", "false", "off", "no"].includes(structuredFlag);
 	const backoffRaw = Number(process.env.PI_ROAM_TASK_CALLBACK_BACKOFF_MS);
@@ -1314,7 +1492,28 @@ function readConfig(): TaskConfig {
 			: CALLBACK_BACKOFF_BASE_MS;
 	const pendingRaw = countFrom(process.env.PI_ROAM_TASK_MAX_PENDING, "PI_ROAM_TASK_MAX_PENDING", 0, 500);
 	const maxPending = pendingRaw === false ? 0 : pendingRaw;
-	return { keys, pollMs, maxActive, structured, callbackBackoffMs, ratePerMinute, maxPending };
+	const idleFailRaw = countFrom(
+		process.env.PI_ROAM_TASK_IDLE_FAIL_MS,
+		"PI_ROAM_TASK_IDLE_FAIL_MS",
+		DEFAULT_IDLE_FAIL_MS,
+		600_000,
+	);
+	const idleFailMs = idleFailRaw === false ? DEFAULT_IDLE_FAIL_MS : idleFailRaw;
+	const publicHosts = (process.env.PI_PUBLIC_HOST ?? "")
+		.split(",")
+		.map((name) => name.trim().toLowerCase())
+		.filter((name) => name !== "");
+	return {
+		keys,
+		pollMs,
+		maxActive,
+		structured,
+		callbackBackoffMs,
+		ratePerMinute,
+		maxPending,
+		idleFailMs,
+		publicHosts,
+	};
 }
 
 /** One configured caller from a parsed JSON entry, or `undefined` when it is not one. */
@@ -1325,8 +1524,8 @@ function keyFrom(value: unknown, defaultRate: number): TaskApiKey | undefined {
 	const key = entry.key;
 	const workspace = entry.workspace;
 	if (typeof name !== "string" || name.trim() === "" || name.length > 200) return undefined;
-	if (typeof key !== "string" || key.length < 8) return undefined;
-	if (typeof workspace !== "string" || workspace === "" || workspace.length > 200) return undefined;
+	if (typeof key !== "string" || key.trim() === "" || key.length < 8 || key.length > 2000) return undefined;
+	if (typeof workspace !== "string" || workspace.trim() === "" || workspace.length > 200) return undefined;
 	const model = modelFrom(entry.model, `PI_ROAM_TASK_KEYS[${name}].model`);
 	if (entry.model !== undefined && model === undefined) return undefined;
 	const callbackUrl = callbackUrlFrom(entry.callbackUrl, `PI_ROAM_TASK_KEYS[${name}].callbackUrl`);
@@ -1380,12 +1579,25 @@ function modelFrom(value: unknown, where: string): ModelChoice | undefined {
 		return undefined;
 	}
 	const choice = parsed as Record<string, unknown>;
-	if (typeof choice.provider !== "string" || typeof choice.model !== "string") {
-		console.warn(`pi-roam: ${where} must name a provider and a model`);
+	if (
+		typeof choice.provider !== "string" ||
+		choice.provider.trim() === "" ||
+		choice.provider.length > 200 ||
+		typeof choice.model !== "string" ||
+		choice.model.trim() === "" ||
+		choice.model.length > 200
+	) {
+		console.warn(`pi-roam: ${where} must name a provider and a model (non-empty, at most 200 characters)`);
 		return undefined;
 	}
-	const thinking = typeof choice.thinking === "string" ? choice.thinking : "medium";
-	return { provider: choice.provider, model: choice.model, thinking } as unknown as ModelChoice;
+	const thinking = choice.thinking === undefined ? "medium" : choice.thinking;
+	if (typeof thinking !== "string" || !MODEL_THINKING_LEVELS.has(thinking)) {
+		console.warn(
+			`pi-roam: ${where}.thinking must be one of ${[...MODEL_THINKING_LEVELS].join(", ")}; the entry is ignored`,
+		);
+		return undefined;
+	}
+	return { provider: choice.provider, model: choice.model, thinking } as ModelChoice;
 }
 
 /** A bounded integer query parameter, or `undefined` when it is not one. */

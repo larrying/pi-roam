@@ -1,0 +1,4 @@
+PASS short: rejected 401
+PASS short: authenticated GET rejected 401
+PASS short: health still 200
+SUMMARY short pass=3 fail=0

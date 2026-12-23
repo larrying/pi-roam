@@ -1,0 +1,8 @@
+PASS image /home/pi/.config/pi owned by pi (10001:10001)
+PASS named volume /home/pi/.config/pi is writable by user pi
+PASS plugin overwrite: stale marker placed
+PASS plugin overwrite: container ready after restart
+PASS plugin overwrite: stale marker removed
+PASS plugin overwrite: installed server.ts matches mounted source
+PASS plugin overwrite: entrypoint logged install
+SUMMARY container-checks pass=7 fail=0

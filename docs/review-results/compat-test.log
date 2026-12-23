@@ -1,0 +1,11 @@
+PASS compat: main checkout exits 0
+PASS compat: main checkout reports no-op
+PASS compat: main checkout left unchanged
+PASS compat: v1.11.0 exits 0
+PASS compat: v1.11.0 reports patched
+PASS compat: v1.11.0 listen host reads PI_HOST
+PASS compat: unknown source fails loudly
+PASS live: v1.11.0 bin has no public-host option
+PASS live: v1.11.0 server has PI_HOST patch
+PASS live: v1.11.0 owner link printed in logs
+SUMMARY compat pass=10 fail=0

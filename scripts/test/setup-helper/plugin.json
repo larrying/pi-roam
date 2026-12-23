@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "test.setup",
+	"version": "0.0.1",
+	"title": "Test Setup",
+	"description": "Test-only helper: create Project workspaces and report derived ids for API review.",
+	"icon": "lan",
+	"requires": ["pi.things", "pi.coding", "pi.providers"]
+}

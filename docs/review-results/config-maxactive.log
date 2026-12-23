@@ -1,0 +1,2 @@
+PASS whitespace MAX_ACTIVE defaults to 4 (4 submitted, 1 queued)
+SUMMARY maxactive pass=1 fail=0

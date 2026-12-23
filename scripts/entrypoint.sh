@@ -19,9 +19,17 @@ if [ ! -d "$PLUGIN_DST" ] || [ "${PI_ROAM_TASK_PLUGIN_OVERWRITE:-0}" = "1" ]; th
 	echo "pi-roam: installed plugin into $PLUGIN_DST"
 fi
 
-set -- server --dir "$DATA_DIR" --host "$HOST" --port "$PORT"
-if [ -n "${PI_PUBLIC_HOST:-}" ]; then
-	set -- "$@" --public-host "$PI_PUBLIC_HOST"
+BIN="/opt/pi/apps/roam/src/bin.ts"
+if grep -q -- '"public-host"' "$BIN" 2>/dev/null; then
+	set -- server --dir "$DATA_DIR" --host "$HOST" --port "$PORT"
+	if [ -n "${PI_PUBLIC_HOST:-}" ]; then
+		set -- "$@" --public-host "$PI_PUBLIC_HOST"
+	fi
+else
+	# Pi Roam v1.11.0 has no --host/--public-host flags: the source patch reads PI_HOST for the listen address and
+	# the roam.task plugin admits PI_PUBLIC_HOST via its Http hosts contribution.
+	export PI_HOST="$HOST"
+	set -- server --dir "$DATA_DIR" --port "$PORT"
 fi
 
-exec node --conditions=source --disable-warning=ExperimentalWarning /opt/pi/apps/roam/src/bin.ts "$@"
+exec node --conditions=source --disable-warning=ExperimentalWarning "$BIN" "$@"
