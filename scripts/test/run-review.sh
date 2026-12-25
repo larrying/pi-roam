@@ -45,7 +45,9 @@ if [ "${REBUILD:-0}" = "1" ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1;
 	mkdir -p "$TMP/src"
 	tar xzf "$TAR" -C "$TMP/src" --strip-components=1
 	cp -al "$TMP/src" "$TMP/pi"
-	cp -a "$ROOT/plugin" "$TMP/plugin"
+	mkdir -p "$TMP/plugins"
+	cp -a "$ROOT/plugins/roam-task" "$TMP/plugins/roam-task"
+	cp -a "$ROOT/plugins/owner-login" "$TMP/plugins/owner-login"
 	cp -a "$ROOT/scripts" "$TMP/scripts"
 	python3 - "$ROOT/Dockerfile" "$TMP/Dockerfile" <<'PY'
 import sys
@@ -94,7 +96,7 @@ wait_health() {
 
 # ---------- create test Project workspaces through setup helper ----------
 docker run -d --name "$SETUP_CONTAINER" --network "$NET" -p 18799:8799 -v "$DATA_VOL:/data" \
-	-v "$ROOT/plugin:/opt/pi-roam/plugin:ro" \
+	-v "$ROOT/plugins/roam-task:/opt/pi-roam/plugins/roam-task:ro" \
 	-e PI_PUBLIC_HOST=tasks.internal -e PI_ROAM_TASK_PLUGIN_OVERWRITE=1 \
 	-e PI_ROAM_TASK_POLL_MS=250 -e PI_ROAM_TASK_IDLE_FAIL_MS=3000 \
 	-e 'PI_ROAM_TASK_KEYS=[{"name":"setup","key":"setup-secret-123","workspace":"ws-placeholder"}]' \
@@ -137,7 +139,7 @@ MULTI_KEYS='[{"name":"crm","key":"crm-secret-123","workspace":"'"$A"'","callback
 start_multi() {
 	docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 	docker run -d --name "$CONTAINER" --network "$NET" -p 18799:8799 -v "$DATA_VOL:/data" \
-		-v "$ROOT/plugin:/opt/pi-roam/plugin:ro" \
+		-v "$ROOT/plugins/roam-task:/opt/pi-roam/plugins/roam-task:ro" \
 		-e PI_PUBLIC_HOST=tasks.internal -e PI_ROAM_TASK_PLUGIN_OVERWRITE=1 \
 		-e PI_ROAM_TASK_POLL_MS=250 -e PI_ROAM_TASK_MAX_ACTIVE=1 -e PI_ROAM_TASK_MAX_PENDING=3 \
 		-e PI_ROAM_TASK_CALLBACK_BACKOFF_MS=500 -e PI_ROAM_TASK_IDLE_FAIL_MS=3000 \
@@ -162,7 +164,7 @@ run_logged container-checks env IMAGE="$IMAGE" PI_CONTAINER="$CONTAINER" node "$
 start_single() {
 	docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 	docker run -d --name "$CONTAINER" --network "$NET" -p 18799:8799 -v "$DATA_VOL:/data" \
-		-v "$ROOT/plugin:/opt/pi-roam/plugin:ro" \
+		-v "$ROOT/plugins/roam-task:/opt/pi-roam/plugins/roam-task:ro" \
 		-e PI_PUBLIC_HOST=tasks.internal -e PI_ROAM_TASK_PLUGIN_OVERWRITE=1 \
 		-e PI_ROAM_TASK_POLL_MS=250 -e PI_ROAM_TASK_MAX_ACTIVE=0 -e PI_ROAM_TASK_IDLE_FAIL_MS=3000 \
 		-e PI_ROAM_TASK_STRUCTURED=off \
@@ -180,7 +182,7 @@ run_scenario() {
 	shift
 	docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 	docker run -d --name "$CONTAINER" --network "$NET" -p 18799:8799 -v "$DATA_VOL:/data" \
-		-v "$ROOT/plugin:/opt/pi-roam/plugin:ro" \
+		-v "$ROOT/plugins/roam-task:/opt/pi-roam/plugins/roam-task:ro" \
 		-e PI_PUBLIC_HOST=tasks.internal -e PI_ROAM_TASK_PLUGIN_OVERWRITE=1 \
 		-e PI_ROAM_TASK_POLL_MS=250 \
 		"$@" "$IMAGE" >/dev/null
@@ -206,7 +208,7 @@ sh -n scripts/entrypoint.sh >>"$RESULTS/build-check.log" 2>&1
 node --check scripts/compat-v1.11.0.mjs >>"$RESULTS/build-check.log" 2>&1
 for f in scripts/test/*.mjs; do node --check "$f" >>"$RESULTS/build-check.log" 2>&1; done
 TMP_PLUGIN="$(mktemp -d /tmp/pi-plugin-check.XXXXXX)"
-cp -a plugin "$TMP_PLUGIN/plugin"
+cp -a plugins/roam-task "$TMP_PLUGIN/plugin"
 if docker run --rm -v "$TMP_PLUGIN/plugin:/work" -w /work node:26-bookworm-slim sh -c \
 	'npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmmirror.com >/tmp/npm.log 2>&1 && npm run check' >"$RESULTS/plugin-check.log" 2>&1; then
 	echo "plugin-check ok"

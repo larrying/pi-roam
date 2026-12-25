@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "owner.login",
+	"version": "0.1.0",
+	"title": "Owner password login",
+	"description": "Password sign-in for the owner on a private Pi Roam deployment. Emergency owner links remain available.",
+	"icon": "person",
+	"requires": ["pi.things", "pi.sign-in"]
+}

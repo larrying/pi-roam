@@ -1,6 +1,9 @@
-# Example nginx reverse proxy for Pi Roam Tasks.
+# Example nginx reverse proxy for Pi Roam Tasks (optional; Caddy is the default in docker-compose.yml).
 # Required: forward the browser's Host (with port) and support WebSocket upgrades on /chord.
 # Pi Roam treats proxied requests as https; keep the proxy -> Pi Roam hop on a private network (tokens travel there).
+# This example is for an external proxy on 443 (Host without port); set PI_PUBLIC_HOST=tasks.internal accordingly.
+# Also replicate Caddy's /login redirect and /sw.js override (serve deploy/sw.js with Cache-Control: no-cache)
+# if you switch away from the bundled Caddy setup.
 
 map $http_upgrade $connection_upgrade {
 	default upgrade;

@@ -1,5 +1,8 @@
 node_modules/
 .env
+.env.*
+!.env.example
+work/
 *.log
 .DS_Store
 # Review test artifacts (kept in repo as verification evidence)

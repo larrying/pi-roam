@@ -29,8 +29,8 @@ These scripts are test-only (the production image does not contain them). They w
 ## Run
 
 ```sh
-# from repo root; uses /home/cyl/pi-1.11.0.tar.gz by default (override PI_SOURCE_TAR)
-REBUILD=1 scripts/test/run-review.sh
+# from repo root; PI_SOURCE_TAR defaults to the legacy path /home/cyl/pi-1.11.0.tar.gz (override for your build source)
+REBUILD=1 PI_SOURCE_TAR=/path/to/pi-1.11.0.tar.gz scripts/test/run-review.sh
 ```
 
 Results/logs are stored under `docs/review-results/`. The runner cleans containers/network/volumes but leaves the

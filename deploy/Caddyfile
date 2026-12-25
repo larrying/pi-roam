@@ -1,9 +1,29 @@
 # Caddy reverse proxy for Pi Roam Tasks.
 # Caddy keeps the original Host header and proxies WebSocket upgrades (/chord) by default.
-# Requests arriving from a non-loopback address must carry one of Pi Roam's allowed host names
-# (start flag --public-host / env PI_PUBLIC_HOST, or the Public address thing in Roam's settings).
-{$PI_ROAM_TASK_HOST:tasks.internal} {
-	# For an internal/corporate CA instead of ACME:
-	# tls internal
-	reverse_proxy pi-roam:8799
+# Required env: PI_ROAM_TASK_HOST = public domain or IP (no scheme, no port).
+# Remote browsers must use HTTPS: Pi Roam marks remote-origin cookies Secure and checks Origin.
+# This deployment uses Let's Encrypt's short-lived certificate profile (works for public IPs and domains).
+# Browsers omit SNI for bare IP literals, so default_sni selects the matching certificate.
+# Ports 80/tcp (ACME HTTP-01 + redirect) and 8799/tcp (HTTPS) must be reachable from the Internet.
+{
+	default_sni {$PI_ROAM_TASK_HOST}
+}
+https://{$PI_ROAM_TASK_HOST}:8799 {
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+	handle /sw.js {
+		root * /srv
+		header Cache-Control "no-cache"
+		header Content-Disposition "attachment"
+		header Content-Type "text/javascript; charset=utf-8"
+		file_server
+	}
+	handle {
+		redir /login /_pi-roam/sign-in/owner-password/ 302
+		redir /login/ /_pi-roam/sign-in/owner-password/ 302
+		reverse_proxy pi-roam:8799
+	}
 }

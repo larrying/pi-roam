@@ -1,0 +1,24 @@
+# Intranet / offline Caddy config for Pi Roam Tasks.
+# Uses a local CA (no Internet/ACME needed): set PI_ROAM_TASK_HOST to the intranet IP or domain.
+# Clients must trust Caddy's local root CA:
+#   docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt > caddy-root.crt
+# Or replace `tls internal` with your corporate certificate, e.g. `tls /etc/caddy/cert.pem /etc/caddy/key.pem`
+# and mount the certificate files into the caddy service.
+{
+	default_sni {$PI_ROAM_TASK_HOST}
+}
+https://{$PI_ROAM_TASK_HOST}:8799 {
+	tls internal
+	handle /sw.js {
+		root * /srv
+		header Cache-Control "no-cache"
+		header Content-Disposition "attachment"
+		header Content-Type "text/javascript; charset=utf-8"
+		file_server
+	}
+	handle {
+		redir /login /_pi-roam/sign-in/owner-password/ 302
+		redir /login/ /_pi-roam/sign-in/owner-password/ 302
+		reverse_proxy pi-roam:8799
+	}
+}

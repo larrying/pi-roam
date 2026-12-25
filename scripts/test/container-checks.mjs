@@ -89,7 +89,7 @@ function health() {
 	const markerAfter = sh("docker", ["exec", CONTAINER, "sh", "-c", `test -e ${marker} && echo yes || echo no`]).trim();
 	check("plugin overwrite: stale marker removed", markerAfter === "no", markerAfter);
 	const installed = sh("docker", ["exec", CONTAINER, "cat", "/data/pi/plugins/roam-task/server.ts"], { maxBuffer: 4_000_000 });
-	const host = readFileSync(join(ROOT, "plugin/server.ts"), "utf8");
+	const host = readFileSync(join(ROOT, "plugins/roam-task/server.ts"), "utf8");
 	const hash = (s) => createHash("sha256").update(s).digest("hex");
 	check("plugin overwrite: installed server.ts matches mounted source", hash(installed) === hash(host), `${hash(installed)} vs ${hash(host)}`);
 	let logs = "";

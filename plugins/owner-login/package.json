@@ -1,0 +1,10 @@
+{
+	"name": "pi-roam-owner-login-plugin",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Owner password sign-in provider for Pi Roam.",
+	"peerDependencies": {
+		"@earendil-works/pi-roam": "^1.11.0"
+	}
+}

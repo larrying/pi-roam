@@ -11,7 +11,7 @@ FROM ${NODE_IMAGE} AS builder
 ARG PI_REPO=https://github.com/earendil-works/pi.git
 ARG PI_REF=main
 # Mirrors used for the build (networks where npmjs.org / rustup.rs / crates.io are slow).
-ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG NPM_REGISTRY=https://repo.huaweicloud.com/repository/npm/
 ARG RUSTUP_DIST_SERVER=https://rsproxy.cn
 ARG RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
 ARG CRATES_MIRROR=sparse+https://rsproxy.cn/index/
@@ -67,12 +67,14 @@ RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates git openssh-client \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& useradd -m -u 10001 -U pi \
-	&& mkdir -p /data/pi /opt/pi-roam /home/pi/.config/pi \
-	&& chown -R pi:pi /data /opt/pi-roam /home/pi/.config
+	&& mkdir -p /data/pi /workspace /opt/pi-roam /home/pi/.config/pi \
+	&& chown -R pi:pi /data /workspace /opt/pi-roam /home/pi/.config
 
 COPY --from=builder /opt/pi /opt/pi
 COPY --from=builder --chmod=0755 /opt/pi-env-daemon/pi-env /opt/pi/packages/env/daemon/target/debug/pi-env
-COPY plugin /opt/pi-roam/plugin
+COPY plugins/roam-task /opt/pi-roam/plugins/roam-task
+COPY plugins/owner-login /opt/pi-roam/plugins/owner-login
+COPY scripts/set-owner-password.mjs /opt/pi-roam/scripts/set-owner-password.mjs
 COPY scripts/entrypoint.sh /usr/local/bin/pi-roam-entrypoint
 RUN chmod 0755 /usr/local/bin/pi-roam-entrypoint \
 	&& printf '#!/bin/sh\nexec node --conditions=source --disable-warning=ExperimentalWarning /opt/pi/apps/roam/src/bin.ts "$@"\n' > /usr/local/bin/pi-roam \

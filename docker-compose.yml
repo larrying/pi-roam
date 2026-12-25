@@ -1,14 +1,29 @@
-# Pi Roam Tasks: one Pi (server) + optional Caddy reverse proxy.
+# Pi Roam Tasks：一个 Pi 服务 + 内置 TLS 入口 Caddy。
 #
-#   cp .env.example .env    # fill PI_ROAM_TASK_KEYS / PI_ROAM_TASK_KEY + workspace
+# 开箱即用（全新部署，.env 可完全不存在；有 .env 占位符也会自动补全）：
 #   docker compose up -d --build
-#   docker compose logs -f pi-roam
+#   docker compose logs pi-roam | grep -E 'auto-generated task API key|using public host'
+#   # 浏览器打开 https://<检测到的公网IP或域名>:8799/login；首次也可用日志里的 owner link
+#   # 推荐随手设置 owner 密码：docker compose exec pi-roam node /opt/pi-roam/scripts/set-owner-password.mjs
 #
-# First sign-in (owner link): `docker compose exec pi-roam pi-roam login --link --dir /data/pi`
-# (the `pi-roam` wrapper in the image runs this checkout's src/bin.ts against the data directory's socket).
-# On PI_REF=v1.11.0 (no `login` subcommand) the owner link is printed in `docker compose logs pi-roam` at startup.
-# Set PI_PUBLIC_HOST / PI_ROAM_TASK_HOST in .env so requests through the proxy are admitted.
+# 可选：./scripts/bootstrap.sh <公网IP或域名> 固定 host 并生成 .env；不传参数时自动检测公网 IP。
+# 自动配置失败时可在 .env 显式设置 PI_ROAM_TASK_HOST=<公网IP或域名>；其余字段均有自动默认：
+#   - 无 API key 配置时，入口自动生成并持久化到数据卷 /data/pi/task-api-key，日志打印一次；
+#   - API key 的 workspace 为 "auto"（或旧占位符）时，首个任务自动创建默认 Project "Tasks"（/workspace）；
+#   - PI_PUBLIC_HOST 自动派生为 <PI_ROAM_TASK_HOST>:<PI_PORT>；
+#   - work-init 一次性修正 ./work 属主为容器 uid 10001，避免新建目录无法写入。
+# 端口：80/tcp（ACME HTTP-01 签发与续期，并跳转到 HTTPS）和 8799/tcp（HTTPS/WebSocket）需对公网开放。
 services:
+  work-init:
+    # Reuses the already-required Caddy image; runs once as root to create/chown the bind-mounted workspace.
+    image: caddy:2.11.9
+    init: true
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mkdir -p /workspace && chown 10001:10001 /workspace && find /workspace ! -user 10001 -exec chown 10001:10001 {} + 2>/dev/null || true"]
+    volumes:
+      - ./work:/workspace
+
   pi-roam:
     build:
       context: .
@@ -17,38 +32,64 @@ services:
         PI_REPO: ${PI_REPO:-https://github.com/earendil-works/pi.git}
         PI_REF: ${PI_REF:-main}
         NODE_IMAGE: ${NODE_IMAGE:-node:26-bookworm-slim}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://repo.huaweicloud.com/repository/npm/}
     image: pi-roam:latest
     init: true
     restart: unless-stopped
+    depends_on:
+      work-init:
+        condition: service_completed_successfully
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       PI_DATA_DIR: ${PI_DATA_DIR:-/data/pi}
       PI_HOST: ${PI_HOST:-0.0.0.0}
       PI_PORT: ${PI_PORT:-8799}
+      PI_ROAM_TASK_HOST: ${PI_ROAM_TASK_HOST:-}
+      PI_PUBLIC_HOST: ${PI_PUBLIC_HOST:-}
+      PI_ROAM_TASK_AUTO: ${PI_ROAM_TASK_AUTO:-1}
+      PI_ROAM_TASK_PLUGIN_OVERWRITE: ${PI_ROAM_TASK_PLUGIN_OVERWRITE:-0}
     volumes:
       - pi-data:/data
       - pi-home-config:/home/pi/.config/pi
-    # Publish only on loopback: put Caddy (or your own reverse proxy) in front for TLS and a host name.
-    # Requests reaching Pi Roam from a non-loopback address are admitted only for a Host in --public-host /
-    # Public address, so set PI_PUBLIC_HOST (or PI_ROAM_TASK_HOST) when you go through a proxy or a host port.
+      # 用户的代码仓库放在 ./work；必须对容器内 uid 10001 可写（bootstrap.sh 会处理）。
+      - ./work:/workspace
+    # Pi Roam 需要 TLS，且远程访问的 Host 必须在 PI_PUBLIC_HOST 准入列表中。
+    # 仅保留回环直连用于本机诊断/测试；外部访问一律经过 Caddy 的 HTTPS。
     ports:
-      - "127.0.0.1:8799:8799"
+      - "127.0.0.1:18799:8799"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:' + (process.env.PI_PORT || 8799) + '/x/roam.task/v1/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\"",
+        ]
+      interval: 5s
+      timeout: 3s
+      start_period: 15s
+      retries: 12
 
   caddy:
-    image: caddy:2
-    profiles: ["proxy"]
+    # Caddy 2.11+ 支持 Let's Encrypt shortlived IP 证书配置。
+    image: caddy:2.11.9
     init: true
     restart: unless-stopped
     depends_on:
-      - pi-roam
+      pi-roam:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/usr/local/bin/caddy-entrypoint.sh"]
     environment:
-      PI_ROAM_TASK_HOST: ${PI_ROAM_TASK_HOST:-tasks.internal}
+      # 公网域名或 IP（不含协议和端口）；留空/占位符时入口自动检测或从 PI_PUBLIC_HOST 派生。
+      PI_ROAM_TASK_HOST: ${PI_ROAM_TASK_HOST:-}
+      PI_PUBLIC_HOST: ${PI_PUBLIC_HOST:-}
     ports:
-      - "80:80"
-      - "443:443"
+      - "0.0.0.0:8799:8799"
+      - "0.0.0.0:${PI_ROAM_HTTP_PORT:-80}:80"
     volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - "${PI_ROAM_CADDYFILE:-./deploy/Caddyfile}:/etc/caddy/Caddyfile:ro"
+      - ./deploy/caddy-entrypoint.sh:/usr/local/bin/caddy-entrypoint.sh:ro
+      - ./deploy/sw.js:/srv/sw.js:ro
       - caddy-data:/data
       - caddy-config:/config
 

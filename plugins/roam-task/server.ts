@@ -6,6 +6,8 @@
 // (`TaskBoard`) behind the Tasks app.
 
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
 	and,
@@ -34,7 +36,9 @@ import {
 	uuidv7,
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
+import { Project } from "@earendil-works/pi-roam/v1/coding";
 import type { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
+import { SessionModels } from "@earendil-works/pi-roam/v1/providers";
 import {
 	admitOwner,
 	Http,
@@ -44,12 +48,21 @@ import {
 	ServerRuntime,
 	Things,
 } from "@earendil-works/pi-roam/v1/server";
+import { listOffers } from "@earendil-works/pi-roam/v1/server/providers";
+import { nearestDefaults } from "@earendil-works/pi-roam/v1/server/sessions";
 import { SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { TaskBoard, type TaskResult, type TaskView } from "./contract.ts";
 import { taskPlugin } from "./plugin.ts";
 
 /** The plugin's version, as `/v1/health` reports it. */
 const PLUGIN_VERSION = "0.4.0";
+
+/** The API-key workspace value that lazily creates and uses a default Project. */
+const AUTO_WORKSPACE = "auto";
+const KEY_PLACEHOLDER = "REPLACE_WITH_RANDOM_API_KEY";
+const WORKSPACE_PLACEHOLDER = "REPLACE_WITH_PROJECT_WORKSPACE_ID";
+/** Where the auto-created workspace id is persisted in the Pi data directory. */
+const AUTO_WORKSPACE_FILE = "roam-task-workspace";
 
 /** How long a task title may be (a workspace's name). */
 const TITLE_MAX = 120;
@@ -278,7 +291,7 @@ const TaskStore = taskPlugin.local("task-store", {
 type TaskApiKey = {
 	readonly name: string;
 	readonly key: string;
-	readonly workspace: WorkspaceId;
+	readonly workspace: WorkspaceId | typeof AUTO_WORKSPACE;
 	readonly model?: ModelChoice;
 	readonly callbackUrl?: string;
 	/** Requests per minute allowed on POST /v1/tasks for this key (`0`: unlimited). */
@@ -300,10 +313,17 @@ type TaskConfig = {
 	readonly publicHosts: readonly string[];
 };
 
-/** What the routes and the loop read: the server runtime and the loaded configuration. */
+/** Mutable per-server cache for the lazily created default workspace. */
+type AutoWorkspaceState = {
+	id?: WorkspaceId;
+	promise?: Promise<WorkspaceId>;
+};
+
+/** What the routes and the loop read: the server runtime, the loaded configuration and the auto workspace cache. */
 type Deps = {
 	readonly runtime: { readonly value: ServerRuntime };
 	readonly config: TaskConfig;
+	readonly autoWorkspace: AutoWorkspaceState;
 };
 
 const TASKS_PATH = taskPlugin.route("v1/tasks");
@@ -335,7 +355,7 @@ export default defineFacet((host) => {
 	serveBoard(host);
 	contribute(host, taskPlugin.id("http"), (self) => {
 		const runtime = self.registry(ServerRuntime);
-		const deps: Deps = { runtime, config };
+		const deps: Deps = { runtime, config, autoWorkspace: {} };
 		self.contribute(Http, {
 			...(config.publicHosts.length === 0 ? {} : { hosts: config.publicHosts }),
 			routes: {
@@ -608,6 +628,18 @@ async function createTask(request: HttpRequest, ctx: Ctx, deps: Deps): Promise<H
 	if (!parsed.ok) return jsonResponse(400, { error: parsed.error });
 	const body = parsed.body;
 	return deps.runtime.value.host.root(async (root) => {
+		let workspace: string;
+		try {
+			workspace = String(await keyWorkspace(root, key, deps));
+		} catch (error) {
+			if (error instanceof ModelPreflightError) {
+				console.warn(`pi-roam: task rejected for key ${key.name}: ${error.message}`);
+				return jsonResponse(409, { error: error.code, message: error.message });
+			}
+			const message = errorMessage(error).slice(0, 500);
+			console.error(`pi-roam: cannot resolve workspace for task: ${message}`);
+			return jsonResponse(500, { error: "workspace unavailable", detail: message });
+		}
 		const store = await root.get(TaskStore, {});
 		const id = uuidv7();
 		const now = epochNow();
@@ -620,7 +652,7 @@ async function createTask(request: HttpRequest, ctx: Ctx, deps: Deps): Promise<H
 			title,
 			prompt: body.prompt,
 			requestId: body.requestId,
-			workspace: String(key.workspace),
+			workspace,
 			session: "",
 			status: "queued",
 			answer: "",
@@ -636,14 +668,19 @@ async function createTask(request: HttpRequest, ctx: Ctx, deps: Deps): Promise<H
 		};
 		let existing: TaskRow | null = null;
 		let capped = false;
-		// The lookup and the insert are one dispatch-gated decision, so concurrent retries with the same
-		// (source, requestId) cannot both pass the lookup and create two rows.
+		let modelIssue: ModelPreflightIssue | undefined;
+		// The lookup, preflight and insert are one dispatch-gated decision, so concurrent retries with the same
+		// (source, requestId) cannot both pass the lookup and create two rows, and a rejected model never leaves a row.
 		await withDispatchGate(async () => {
 			existing = await store.find(
-				{ workspace: String(key.workspace), source: body.source, requestId: body.requestId },
+				{ workspace, source: body.source, requestId: body.requestId },
 				root,
 			);
 			if (existing !== null) return;
+			const workspaceId = workspace as WorkspaceId;
+			const defaults = await nearestDefaults(workspaceId, root);
+			modelIssue = await checkModelPreflight(root, workspaceId, key.model ?? defaults.model);
+			if (modelIssue !== undefined) return;
 			if (deps.config.maxPending > 0) {
 				const inFlight = await store.inFlight({ limit: deps.config.maxPending }, root);
 				if (inFlight.length >= deps.config.maxPending) {
@@ -655,6 +692,10 @@ async function createTask(request: HttpRequest, ctx: Ctx, deps: Deps): Promise<H
 			await recordAudit(root, store, row, "task.created", `requestId=${body.requestId}`);
 		});
 		if (existing !== null) return jsonResponse(200, { ...jsonObject(taskView(existing)), duplicate: true });
+		if (modelIssue !== undefined) {
+			console.warn(`pi-roam: task rejected for key ${key.name}: ${modelIssue.message}`);
+			return jsonResponse(409, { error: modelIssue.code, message: modelIssue.message, workspace });
+		}
 		if (capped) return jsonResponse(429, { error: "too many pending tasks", limit: deps.config.maxPending });
 		// Dispatch as many queued tasks as free slots allow (this one included when it fits).
 		await withDispatchGate(() => drainQueue(root, deps));
@@ -677,8 +718,9 @@ async function listTasks(request: HttpRequest, ctx: Ctx, deps: Deps): Promise<Ht
 	const status = request.query.get("status");
 	const notify = request.query.get("notify");
 	return deps.runtime.value.host.root(async (root) => {
+		const workspace = String(await keyWorkspace(root, key, deps));
 		const store = await root.get(TaskStore, {});
-		const rows = await store.list({ workspace: String(key.workspace), limit: 100 }, root);
+		const rows = await store.list({ workspace, limit: 100 }, root);
 		const filtered = rows.filter(
 			(row) =>
 				(source === null || source === "" || row.source === source) &&
@@ -697,9 +739,10 @@ async function getTask(request: HttpRequest, id: string, ctx: Ctx, deps: Deps): 
 	if (id === "") return jsonResponse(400, { error: "missing task id" });
 	if (id.length > 100) return jsonResponse(404, { error: "task not found" });
 	return deps.runtime.value.host.root(async (root) => {
+		const workspace = String(await keyWorkspace(root, key, deps));
 		const store = await root.get(TaskStore, {});
 		const row = await store.get({ id }, root);
-		if (row === null || row.workspace !== String(key.workspace))
+		if (row === null || row.workspace !== workspace)
 			return jsonResponse(404, { error: "task not found" });
 		const refreshed = await refreshTask(root, store, row, deps.config.idleFailMs);
 		const viewRow =
@@ -718,9 +761,10 @@ async function cancelTask(request: HttpRequest, id: string, ctx: Ctx, deps: Deps
 	if (id === "") return jsonResponse(400, { error: "missing task id" });
 	if (id.length > 100) return jsonResponse(404, { error: "task not found" });
 	return deps.runtime.value.host.root(async (root) => {
+		const workspace = String(await keyWorkspace(root, key, deps));
 		const store = await root.get(TaskStore, {});
 		const row = await store.get({ id }, root);
-		if (row === null || row.workspace !== String(key.workspace))
+		if (row === null || row.workspace !== workspace)
 			return jsonResponse(404, { error: "task not found" });
 		const outcome = await cancelById(root, id);
 		if (outcome === null) return jsonResponse(404, { error: "task not found" });
@@ -735,9 +779,10 @@ async function redeliverTask(request: HttpRequest, id: string, ctx: Ctx, deps: D
 	if (id === "") return jsonResponse(400, { error: "missing task id" });
 	if (id.length > 100) return jsonResponse(404, { error: "task not found" });
 	return deps.runtime.value.host.root(async (root) => {
+		const workspace = String(await keyWorkspace(root, key, deps));
 		const store = await root.get(TaskStore, {});
 		const row = await store.get({ id }, root);
-		if (row === null || row.workspace !== String(key.workspace))
+		if (row === null || row.workspace !== workspace)
 			return jsonResponse(404, { error: "task not found" });
 		if (row.callbackUrl === "") return jsonResponse(400, { error: "no callback configured for this key" });
 		if (row.status !== "done" && row.status !== "failed" && row.status !== "cancelled")
@@ -757,9 +802,10 @@ async function listEvents(request: HttpRequest, id: string, ctx: Ctx, deps: Deps
 	const limit = intParam(request.query.get("limit"), 50, 1, 200);
 	if (limit === undefined) return jsonResponse(400, { error: "limit must be an integer from 1 to 200" });
 	return deps.runtime.value.host.root(async (root) => {
+		const workspace = String(await keyWorkspace(root, key, deps));
 		const store = await root.get(TaskStore, {});
 		const row = await store.get({ id }, root);
-		if (row === null || row.workspace !== String(key.workspace))
+		if (row === null || row.workspace !== workspace)
 			return jsonResponse(404, { error: "task not found" });
 		const rows = await store.events({ taskId: id, limit }, root);
 		return jsonResponse(200, {
@@ -1321,6 +1367,137 @@ function defaultTitle(prompt: string): string {
 	return text.slice(0, 80) || "Task";
 }
 
+/** Path of the persisted auto-created workspace id. */
+function autoWorkspacePath(): string {
+	return join(process.env.PI_DATA_DIR ?? "/data/pi", AUTO_WORKSPACE_FILE);
+}
+
+/** Reads the persisted auto workspace id, or `undefined` when absent/invalid. */
+async function readAutoWorkspaceId(): Promise<WorkspaceId | undefined> {
+	try {
+		const text = (await readFile(autoWorkspacePath(), "utf8")).trim();
+		if (text === "" || text.length > 200 || /\s/.test(text)) {
+			console.warn(`pi-roam: ${autoWorkspacePath()} is not a valid workspace id; ignoring it`);
+			return undefined;
+		}
+		return text as WorkspaceId;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code !== "ENOENT") {
+			console.warn(`pi-roam: cannot read ${autoWorkspacePath()}: ${errorMessage(error)}; creating a new default Project`);
+		}
+		return undefined;
+	}
+}
+
+/** Persists the auto-created workspace id (best effort; creation itself still succeeds if writing fails). */
+async function writeAutoWorkspaceId(id: WorkspaceId): Promise<void> {
+	const path = autoWorkspacePath();
+	try {
+		const temporary = `${path}.${process.pid}.tmp`;
+		await writeFile(temporary, `${id}\n`, { encoding: "utf8", mode: 0o600 });
+		await rename(temporary, path);
+	} catch (error) {
+		console.warn(`pi-roam: cannot persist auto workspace id to ${path}: ${errorMessage(error)}`);
+	}
+}
+
+/** Resolves a configured key's workspace, lazily creating the default "Tasks" Project for `"auto"`. */
+async function keyWorkspace(root: Ctx<PiRoamPrincipal>, key: TaskApiKey, deps: Deps): Promise<WorkspaceId> {
+	if (key.workspace !== AUTO_WORKSPACE) return key.workspace;
+	const state = deps.autoWorkspace;
+	if (state.id !== undefined) return state.id;
+	if (state.promise === undefined) {
+		state.promise = createOrReadAutoWorkspace(root, key.model).then(
+			(workspace) => {
+				state.id = workspace;
+				return workspace;
+			},
+			(error: unknown) => {
+				state.promise = undefined;
+				throw error;
+			},
+		);
+	}
+	return state.promise;
+}
+
+/** A model/workspace configuration problem `POST /v1/tasks` reports as 409 before creating a task row. */
+interface ModelPreflightIssue {
+	readonly code: "model not configured" | "model not offered";
+	readonly message: string;
+}
+
+class ModelPreflightError extends Error {
+	constructor(
+		readonly code: ModelPreflightIssue["code"],
+		message: string,
+	) {
+		super(message);
+		this.name = "ModelPreflightError";
+	}
+}
+
+/** Checks the model a new task session would start with: a configured model, offered by the workspace now. */
+async function checkModelPreflight(
+	root: Ctx<PiRoamPrincipal>,
+	workspace: WorkspaceId,
+	model: ModelChoice | null,
+): Promise<ModelPreflightIssue | undefined> {
+	if (model === null) {
+		return {
+			code: "model not configured",
+			message: `no model is configured for workspace ${workspace}; configure a model on the Project's Session defaults in Pi Roam, or set "model" on the API key`,
+		};
+	}
+	const offered = await listOffers(await root.get(SessionModels, { workspace, agents: "new" }), model, root);
+	if (!offered) {
+		return {
+			code: "model not offered",
+			message: `model ${model.provider}/${model.model} is not offered in workspace ${workspace}; configure the provider/model in Pi Roam, or set an offered model on the API key`,
+		};
+	}
+	return undefined;
+}
+
+/** Reuses the persisted default Project when it still exists live, otherwise creates it and persists its id. */
+async function createOrReadAutoWorkspace(root: Ctx<PiRoamPrincipal>, model?: ModelChoice): Promise<WorkspaceId> {
+	const things = await root.get(Things, {});
+	const persisted = await readAutoWorkspaceId();
+	if (persisted !== undefined) {
+		const [state] = await things.archivedOf({ workspaces: [persisted] }, root);
+		if (state?.archived === false) {
+			console.log(`pi-roam: auto workspace: using Project ${persisted} from ${autoWorkspacePath()}`);
+			return persisted;
+		}
+		console.warn(`pi-roam: saved auto workspace ${persisted} no longer exists; creating a new default Project`);
+	}
+	const pi = await things.pi({}, root);
+	const owner = await things.owner({}, root);
+	if (model !== undefined) {
+		const issue = await checkModelPreflight(root, pi, model);
+		if (issue !== undefined) throw new ModelPreflightError(issue.code, issue.message);
+	}
+	const made = await makeWorkspace(
+		things,
+		Project,
+		{
+			workspace: pi,
+			name: "Tasks",
+			input: model === undefined ? { folder: "/workspace" } : { folder: "/workspace", model },
+			by: { kind: "person", person: owner },
+		},
+		root,
+	);
+	await writeAutoWorkspaceId(made.workspace);
+	console.log(
+		model === undefined
+			? `pi-roam: auto workspace: created Project "Tasks" (${made.workspace}); configure its model in the Pi Roam UI or set a model on the API key`
+			: `pi-roam: auto workspace: created Project "Tasks" (${made.workspace}) with model ${model.provider}/${model.model}`,
+	);
+	return made.workspace;
+}
+
 /** The configured caller whose key `request` carries (Bearer or `X-API-Key`), or `undefined`. */
 function authorize(request: HttpRequest, config: TaskConfig): TaskApiKey | undefined {
 	const given = apiKeyOf(request);
@@ -1444,14 +1621,16 @@ function readConfig(): TaskConfig {
 		);
 	} else if (hasKey && hasWorkspace) {
 		let valid = true;
-		if (singleKey.trim() === "" || singleKey.length < 8) {
-			console.warn("pi-roam: PI_ROAM_TASK_KEY must be at least 8 non-whitespace characters");
+		if (singleKey.trim() === "" || singleKey.length < 8 || singleKey === KEY_PLACEHOLDER) {
+			console.warn("pi-roam: PI_ROAM_TASK_KEY must be at least 8 non-whitespace characters (not the example placeholder)");
 			valid = false;
 		}
 		if (singleWorkspace.trim() === "" || singleWorkspace.length > 200) {
 			console.warn("pi-roam: PI_ROAM_TASK_WORKSPACE must be a non-empty workspace id of at most 200 characters");
 			valid = false;
 		}
+		const singleWorkspaceResolved =
+			singleWorkspace === WORKSPACE_PLACEHOLDER ? AUTO_WORKSPACE : singleWorkspace;
 		const nameRaw = process.env.PI_ROAM_TASK_NAME;
 		const name = nameRaw === undefined || nameRaw.trim() === "" ? "default" : nameRaw;
 		if (name.length > 200) {
@@ -1468,7 +1647,7 @@ function readConfig(): TaskConfig {
 			addKey({
 				name,
 				key: singleKey,
-				workspace: singleWorkspace as WorkspaceId,
+				workspace: singleWorkspaceResolved === AUTO_WORKSPACE ? AUTO_WORKSPACE : (singleWorkspaceResolved as WorkspaceId),
 				...(model === undefined ? {} : { model }),
 				...(typeof callbackUrl === "string" ? { callbackUrl } : {}),
 				ratePerMinute,
@@ -1522,10 +1701,18 @@ function keyFrom(value: unknown, defaultRate: number): TaskApiKey | undefined {
 	const entry = value as Record<string, unknown>;
 	const name = entry.name;
 	const key = entry.key;
-	const workspace = entry.workspace;
+	const workspaceRaw = entry.workspace;
 	if (typeof name !== "string" || name.trim() === "" || name.length > 200) return undefined;
-	if (typeof key !== "string" || key.trim() === "" || key.length < 8 || key.length > 2000) return undefined;
-	if (typeof workspace !== "string" || workspace.trim() === "" || workspace.length > 200) return undefined;
+	if (
+		typeof key !== "string" ||
+		key.trim() === "" ||
+		key.length < 8 ||
+		key.length > 2000 ||
+		key === KEY_PLACEHOLDER
+	)
+		return undefined;
+	if (typeof workspaceRaw !== "string" || workspaceRaw.trim() === "" || workspaceRaw.length > 200) return undefined;
+	const workspace = workspaceRaw === WORKSPACE_PLACEHOLDER ? AUTO_WORKSPACE : workspaceRaw;
 	const model = modelFrom(entry.model, `PI_ROAM_TASK_KEYS[${name}].model`);
 	if (entry.model !== undefined && model === undefined) return undefined;
 	const callbackUrl = callbackUrlFrom(entry.callbackUrl, `PI_ROAM_TASK_KEYS[${name}].callbackUrl`);
@@ -1538,7 +1725,7 @@ function keyFrom(value: unknown, defaultRate: number): TaskApiKey | undefined {
 	return {
 		name,
 		key,
-		workspace: workspace as WorkspaceId,
+		workspace: workspace === AUTO_WORKSPACE ? AUTO_WORKSPACE : (workspace as WorkspaceId),
 		...(model === undefined ? {} : { model }),
 		...(typeof callbackUrl === "string" ? { callbackUrl } : {}),
 		ratePerMinute: rate,

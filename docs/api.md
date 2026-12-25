@@ -1,8 +1,8 @@
 # 对外 API 文档（roam.task v1）
 
-- Base URL：`http(s)://<host>/x/roam.task`
+- Base URL：`https://<host>:8799/x/roam.task`（远程访问必须 HTTPS；`http://<host>/` 会 308 跳到 HTTPS。Host 需在 Pi 的允许列表里，默认部署由 `PI_ROAM_TASK_HOST` 自动派生）
 - 认证：除 `/v1/health` 外，所有请求必须带 `Authorization: Bearer <api-key>` 或 `X-API-Key: <api-key>`
-- 每个 API key 绑定一个目标 **workspace**（通常是 Pi Roam 的一个 Project，`pi.coding.project`）和可选的默认 `model`、回调 `callbackUrl`
+- 每个 API key 绑定一个目标 **workspace**（通常是 Pi Roam 的一个 Project，`pi.coding.project`）和可选的默认 `model`、回调 `callbackUrl`；`workspace: "auto"` 首次使用时创建/复用默认 Project **Tasks**，key 的 `model` 会写入其 Session defaults
 - 请求与响应均为 JSON（UTF-8）
 - 一个任务对应 Pi Roam 里在目标 workspace 下创建的一个 session；`session` id 可在 Roam UI 的 Coding app 打开看完整 transcript / 改动 / 终端
 
@@ -76,12 +76,14 @@ result: {
 响应：
 - `202 Accepted`：新任务已排队或已派发（看响应里的 `status` 是 `queued` 还是 `submitted`）
 - `200 OK`：幂等命中（同一 workspace 内的 `source + requestId`），返回已有记录并带 `"duplicate": true`
-- `500`：派发失败（如 workspace 配置错误），返回已落库的视图（`status: "failed"`、`error`）
+- `409 Conflict`：模型预检失败，**不创建任务行**、不消耗幂等键：`{"error":"model not configured","message":"...","workspace":"..."}`（Project 没有默认模型且 key 未配置 model）或 `{"error":"model not offered","message":"...","workspace":"..."}`（配置的 provider/model 未在该 workspace 提供）；修正模型/key 配置后用同一 `requestId` 重试即可
+- `500`：派发失败（如 workspace/文件夹配置错误；模型问题已提前返回 409，不会落任务），返回已落库的视图（`status: "failed"`、`error`）
 - `400`：body 不合法；`401`：未授权
 - `429`：触发限制——该 key 超过每分钟请求上限（响应头 `Retry-After: <秒>`，body `{"error":"rate limit exceeded","retryAfterSeconds":N}`）；或在途任务达到 `PI_ROAM_TASK_MAX_PENDING`（body `{"error":"too many pending tasks","limit":N}`）
 
 说明：
 - 返回体就是单个任务视图（见上）。
+- 新建任务前先解析 workspace（`auto` 会先创建/复用 Project **Tasks**；key 有 `model` 时创建 Project 会写入其 Session defaults）并预检模型（`key.model ?? nearestDefaults(workspace).model` 必须存在且在 `SessionModels({ workspace, agents: "new" })` 中可用）；预检失败返回 409，不生成任务记录。
 - 创建成功后立刻尝试派发；若并发已满则 `status: "queued"`，之后由后台循环自动派发，无需再调用。
 - 同一 `(workspace, source, requestId)` 的重复请求不会重复构建会话或重复投递；幂等作用域限制在 key 绑定的 workspace 内，不会返回其他 workspace 的任务。
 
@@ -192,8 +194,8 @@ export function verify(apiKey, rawBody, header) {
 ## curl 示例
 
 ```sh
-BASE=http://127.0.0.1:8799/x/roam.task
-KEY=change-me-crm-secret
+BASE=https://<host>:8799/x/roam.task
+KEY=<你的API key>   # 首次启动日志 auto-generated task API key、/data/pi/task-api-key，或 .env 中 PI_ROAM_TASK_KEYS[].key
 
 # 提交（幂等键 crm-001）
 curl -sS -X POST "$BASE/v1/tasks" \
